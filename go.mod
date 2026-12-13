@@ -2,6 +2,6 @@ module github.com/damonto/ts43-go
 
 go 1.26.3
 
-require github.com/damonto/wwan-go v0.0.1
+require github.com/damonto/wwan-go v0.1.0
 
 require golang.org/x/sys v0.50.0 // indirect
