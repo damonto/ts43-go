@@ -91,40 +91,37 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 	reader := bufio.NewReader(stdin)
 	sourceReaders, err := sourceccid.ListReaders(ctx)
 	if err != nil {
-		return fmt.Errorf("list source readers: %w", err)
+		return fmt.Errorf("source readers: %w", err)
 	}
 	sourceReader, err := chooseReader(reader, stdout, sourceReaders, opts.SourceReader, "source")
 	if err != nil {
-		return fmt.Errorf("choose source reader: %w", err)
+		return err
 	}
 
 	sourceCardReader, err := sourceccid.Open(ctx, sourceReader)
 	if err != nil {
-		return openCCIDError("source reader", err)
+		return fmt.Errorf("source reader: %w", err)
 	}
 	sourceSIMReader, err := sourcesim.NewReader(sourceCardReader)
 	if err != nil {
-		resultErr := fmt.Errorf("create source SIM reader: %w", err)
 		if closeErr := sourceCardReader.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close source card reader: %w", closeErr))
+			err = errors.Join(err, fmt.Errorf("close source card reader: %w", closeErr))
 		}
-		return resultErr
+		return err
 	}
 	sourceCard, err := sourcesim.New(ctx, sourceSIMReader, logger)
 	if err != nil {
-		resultErr := fmt.Errorf("load source SIM: %w", err)
 		if closeErr := sourceSIMReader.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close source SIM reader: %w", closeErr))
+			err = errors.Join(err, fmt.Errorf("close source SIM reader: %w", closeErr))
 		}
-		return resultErr
+		return err
 	}
 	sourceChannel, err := ts43.NewSource(sourceCard)
 	if err != nil {
-		resultErr := fmt.Errorf("create source channel: %w", err)
 		if closeErr := sourceCard.Close(); closeErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close source card: %w", closeErr))
+			err = errors.Join(err, fmt.Errorf("close source card: %w", closeErr))
 		}
-		return resultErr
+		return err
 	}
 	defer func() {
 		if sourceChannel != nil {
@@ -150,7 +147,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 	}
 	targetReader, err := chooseReaderWithDefault(reader, stdout, targetReaders, opts.TargetReader, "target", defaultReaderIndex(targetReaders, sourceReader), sourceReader)
 	if err != nil {
-		return fmt.Errorf("choose target reader: %w", err)
+		return err
 	}
 	target.SetReader(targetReader)
 
@@ -189,10 +186,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		if sourceChannel == nil {
 			return nil, errors.New("source TS.43 reader is already closed")
 		}
-		if err := sourceChannel.Close(); err != nil {
+		err := sourceChannel.Close()
+		sourceChannel = nil
+		if err != nil {
 			return nil, fmt.Errorf("close source TS.43 reader before source LPA: %w", err)
 		}
-		sourceChannel = nil
 		channel, err := lpaccid.New()
 		if err != nil {
 			return nil, err
@@ -254,7 +252,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("create TS.43 client: %w", err)
+		return err
 	}
 
 	return runTransfer(ctx, reader, stdout, client, lpaClient, sourceLPA)
@@ -269,16 +267,9 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	opts.PollTimeout = 10 * time.Minute
 
 	fs := flag.NewFlagSet("esim-transfer", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: %s -source-imei IMEI -target-imei IMEI [flags]\n", fs.Name())
-		fmt.Fprintln(stderr, "")
-		fmt.Fprintln(stderr, "When -server is omitted, -carrier-config-dir supplies the records matched against the source SIM identity.")
-		fmt.Fprintln(stderr, "Use -source-psim for pSIM sources so discovery can select the carrier pSIM transfer type.")
-		fmt.Fprintln(stderr, "The selected source reader is treated as the source profile; no source profile list is built.")
-		fmt.Fprintln(stderr, "")
-		fs.PrintDefaults()
-	}
+	// main reports parse errors. Print usage only for an explicit help request.
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 
 	fs.StringVar(&opts.CarrierConfigDir, "carrier-config-dir", "", "directory containing caller-supplied entitlement.json")
 	fs.StringVar(&opts.Server, "server", "", "TS.43 entitlement server URL")
@@ -314,6 +305,16 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.IntVar(&opts.AutoRetry511Limit, "auto-retry-511", 0, "number of automatic retries after HTTP 511")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(stderr)
+			fmt.Fprintf(stderr, "Usage: %s -source-imei IMEI -target-imei IMEI [flags]\n", fs.Name())
+			fmt.Fprintln(stderr, "")
+			fmt.Fprintln(stderr, "When -server is omitted, -carrier-config-dir supplies the records matched against the source SIM identity.")
+			fmt.Fprintln(stderr, "Use -source-psim for pSIM sources so discovery can select the carrier pSIM transfer type.")
+			fmt.Fprintln(stderr, "The selected source reader is treated as the source profile; no source profile list is built.")
+			fmt.Fprintln(stderr, "")
+			fs.PrintDefaults()
+		}
 		return cliOptions{}, err
 	}
 	if fs.NArg() > 0 {
@@ -343,7 +344,7 @@ func logLevel(debug bool) slog.Level {
 }
 
 func printReaders(w io.Writer) error {
-	readers, err := listCCIDReaders()
+	readers, err := sourceccid.ListReaders(context.Background())
 	if err != nil {
 		return err
 	}
@@ -351,14 +352,6 @@ func printReaders(w io.Writer) error {
 		fmt.Fprintln(w, readerDisplayName(i, readers[i]))
 	}
 	return nil
-}
-
-func listCCIDReaders() ([]string, error) {
-	readers, err := sourceccid.ListReaders(context.Background())
-	if err != nil {
-		return nil, fmt.Errorf("list readers: %w", err)
-	}
-	return readers, nil
 }
 
 func disconnectCCID(channel lpaccid.CCID) error {
@@ -403,7 +396,7 @@ func chooseReaderWithDefault(reader *bufio.Reader, w io.Writer, readers []string
 	for {
 		answer, err := prompt(reader, w, fmt.Sprintf("%s reader [%d]: ", label, defaultIndex+1))
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("choose %s reader: %w", label, err)
 		}
 		if answer == "" {
 			return readers[defaultIndex], nil

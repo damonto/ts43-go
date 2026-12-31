@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"flag"
 	"slices"
 	"strings"
 	"testing"
@@ -75,6 +76,20 @@ func TestChooseReader(t *testing.T) {
 func TestReaderDisplayName(t *testing.T) {
 	if got := readerDisplayName(1, "ACS ACR39U ICC Reader 00 00"); got != "2. ACS ACR39U ICC Reader 00 00" {
 		t.Errorf("readerDisplayName = %q", got)
+	}
+}
+
+func TestParseFlagsDiagnostics(t *testing.T) {
+	for _, args := range [][]string{{"-unknown"}, {"-timeout", "invalid"}, {"-source-imei"}} {
+		var stderr bytes.Buffer
+		if _, err := parseFlags(args, &stderr); err == nil || stderr.Len() != 0 {
+			t.Errorf("parseFlags(%q) error = %v, stderr = %q; want an error for main to print", args, err, &stderr)
+		}
+	}
+	var stderr bytes.Buffer
+	if _, err := parseFlags([]string{"-h"}, &stderr); !errors.Is(err, flag.ErrHelp) ||
+		strings.Count(stderr.String(), "Usage:") != 1 || !strings.Contains(stderr.String(), "-carrier-config-dir") {
+		t.Errorf("parseFlags(-h) error = %v, stderr = %q", err, &stderr)
 	}
 }
 

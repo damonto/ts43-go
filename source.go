@@ -16,7 +16,7 @@ type Source struct {
 
 func NewSource(card *sim.Card) (*Source, error) {
 	if card == nil {
-		return nil, errors.New("creating source channel: USIM card is nil")
+		return nil, errors.New("source USIM card is nil")
 	}
 	return &Source{card: card}, nil
 }
@@ -38,7 +38,7 @@ func (s *Source) Identity(ctx context.Context) (*Identity, error) {
 
 func (s *Source) AuthenticateAKA(ctx context.Context, req *AKARequest) (*AKAResponse, error) {
 	if req == nil {
-		return nil, errors.New("authenticating source SIM: request is nil")
+		return nil, errors.New("AKA request is nil")
 	}
 	result, err := s.card.AKA(ctx, req.Rand, req.Autn)
 	if err != nil {

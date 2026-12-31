@@ -197,6 +197,30 @@ func TestRenewTemporaryTokenWithoutSourceReauthentication(t *testing.T) {
 	}
 }
 
+func TestContinueCredentialRefreshError(t *testing.T) {
+	client := newClient(Config{
+		Entitlement: Entitlement{Server: "https://carrier.example"},
+		HTTPClient: fakeDoer(func(*http.Request) (*http.Response, error) {
+			return response(http.StatusForbidden, ""), nil
+		}),
+	})
+	offer := alignmentOffer()
+	offer.AuthToken = AuthToken{}
+	pending := &Result{State: StatePendingConfiguration, session: &transferSession{offer: offer}}
+
+	result, err := client.Continue(t.Context(), pending, ContinueRequest{})
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("Continue() error = %v, want HTTP 403", err)
+	}
+	if err.Error() != httpErr.Error() {
+		t.Errorf("Continue() error = %q, want %q", err, httpErr)
+	}
+	if result != pending || result.State != StatePendingConfiguration {
+		t.Fatal("Continue() lost the pending configuration")
+	}
+}
+
 func TestContinuePendingConfigurationOnlyQueriesConfiguration(t *testing.T) {
 	client := newClient(Config{Entitlement: Entitlement{Server: "https://carrier.example"}, HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Query().Get("operation") != string(OperationAcquireConf) {

@@ -26,7 +26,7 @@ func (c *Client) Transfer(ctx context.Context) (*Result, error) {
 		return nil, fmt.Errorf("read source SIM identity: %w", err)
 	}
 	if identity == nil {
-		return nil, errors.New("read source SIM identity: identity is missing")
+		return nil, errors.New("source SIM identity is missing")
 	}
 	if err := c.discoverEntitlement(*identity); err != nil {
 		return nil, err
@@ -58,7 +58,7 @@ func (c *Client) discoverEntitlement(identity Identity) error {
 	requested := c.transfer.entitlement
 	discovered, err := c.transfer.entitlements.Discover(identity, requested.SourceSIMType)
 	if err != nil {
-		return fmt.Errorf("discover entitlement config: %w", err)
+		return err
 	}
 	c.applyDiscoveredEntitlement(discovered)
 	return nil
@@ -267,7 +267,7 @@ func (c *Client) fetchTransferTokenWithChannel(ctx context.Context, channel Chan
 func (c *Client) fetchTransferTokenOnce(ctx context.Context, channel Channel, identity Identity, source, target Device) (TransferTokenResult, error) {
 	auth, err := c.authenticate(ctx, channel, identity, source)
 	if err != nil {
-		return TransferTokenResult{}, fmt.Errorf("authenticate TS.43: %w", err)
+		return TransferTokenResult{}, err
 	}
 	auth, err = c.checkEligibility(ctx, channel, identity, source, target, auth)
 	if err != nil {
@@ -453,12 +453,12 @@ func (c *Client) refreshTransferCredential(ctx context.Context, offer *transferO
 			return temporaryCredential(tokens.Temporary), nil
 		}
 		if !isHTTPStatus(err, 511) || c.transfer.entitlement.AutoRetry511Limit <= 0 {
-			return transferCredential{}, fmt.Errorf("renew temporary token: %w", err)
+			return transferCredential{}, err
 		}
 	}
 	tokens, err := c.fetchTransferToken(ctx, offer.SourceIdentity, offer.SourceDevice, offer.TargetDevice)
 	if err != nil {
-		return transferCredential{}, fmt.Errorf("refresh transfer credential: %w", err)
+		return transferCredential{}, err
 	}
 	offer.AuthToken = tokens.Auth
 	offer.TemporaryToken = tokens.Temporary
@@ -486,14 +486,14 @@ func (c *Client) activationAuth(ctx context.Context, offer *transferOffer) (acti
 func (c *Client) refreshActivationAuth(ctx context.Context, offer *transferOffer) (activationAuth, error) {
 	channel := c.transfer.target.Channel
 	if channel == nil {
-		return activationAuth{}, errors.New("refresh activation credential: target channel is required")
+		return activationAuth{}, errors.New("target channel is required to refresh activation credential")
 	}
 	identity, err := channel.Identity(ctx)
 	if err != nil {
 		return activationAuth{}, fmt.Errorf("read target subscription identity: %w", err)
 	}
 	if identity == nil {
-		return activationAuth{}, errors.New("read target subscription identity: identity is missing")
+		return activationAuth{}, errors.New("target subscription identity is missing")
 	}
 	target := offer.TargetDevice
 	target.ICCID = firstNonEmpty(identity.ICCID, target.ICCID)

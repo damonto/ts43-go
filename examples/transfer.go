@@ -41,7 +41,7 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 			}
 			sourceClient, err := sourceLPA()
 			if err != nil {
-				return fmt.Errorf("create source LPA client: %w", err)
+				return err
 			}
 			if err := deleteSourceProfile(reader, w, sourceClient, event); err != nil {
 				return err
@@ -160,7 +160,7 @@ func httpsURL(address string) (*url.URL, error) {
 	if strings.Contains(address, "://") {
 		u, err := url.Parse(address)
 		if err != nil {
-			return nil, fmt.Errorf("parse address: %w", err)
+			return nil, err
 		}
 		if u.Scheme == "" {
 			u.Scheme = "https"

@@ -10,11 +10,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/damonto/euicc-go/lpa"
 	"github.com/damonto/ts43-go"
 )
 
 func TestRunTransferPropagatesContinuationErrors(t *testing.T) {
 	transportErr := errors.New("carrier connection interrupted")
+	sourceLPAErr := errors.New("create source LPA client: reader unavailable")
 	tests := []struct {
 		name       string
 		manageBody string
@@ -22,6 +24,12 @@ func TestRunTransferPropagatesContinuationErrors(t *testing.T) {
 		wantErr    error
 		wantCalls  []ts43.Operation
 	}{
+		{
+			name:       "source LPA factory failure",
+			manageBody: `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":6}}`,
+			wantErr:    sourceLPAErr,
+			wantCalls:  []ts43.Operation{"", ts43.OperationCheck, ts43.OperationManage},
+		},
 		{
 			name:       "user input continuation",
 			manageBody: `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="8"/><characteristic type="MSG"><parm name="Message" value="Confirm transfer"/></characteristic></characteristic></wap-provisioningdoc>`,
@@ -72,9 +80,14 @@ func TestRunTransferPropagatesContinuationErrors(t *testing.T) {
 				t.Fatalf("New() error = %v", err)
 			}
 			reader := bufio.NewReader(strings.NewReader(tt.input))
-			err = runTransfer(t.Context(), reader, io.Discard, client, nil, nil)
+			err = runTransfer(t.Context(), reader, io.Discard, client, nil, func() (*lpa.Client, error) {
+				return nil, sourceLPAErr
+			})
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("runTransfer() error = %v, want %v", err, tt.wantErr)
+				t.Fatalf("runTransfer() error = %v, want %v", err, tt.wantErr)
+			}
+			if err.Error() != tt.wantErr.Error() {
+				t.Errorf("runTransfer() error = %q, want %q", err, tt.wantErr)
 			}
 			if !slices.Equal(calls, tt.wantCalls) {
 				t.Errorf("HTTP operations = %v, want %v", calls, tt.wantCalls)
