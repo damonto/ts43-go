@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/damonto/euicc-go/lpa"
 	"github.com/damonto/euicc-go/sgp22"
 	"github.com/damonto/ts43-go"
 )
@@ -308,6 +309,32 @@ func TestTS43ActivationCode(t *testing.T) {
 			}
 			if got.MatchingID != tt.wantMatching {
 				t.Errorf("MatchingID = %q, want %q", got.MatchingID, tt.wantMatching)
+			}
+		})
+	}
+}
+
+func TestNotificationRetryError(t *testing.T) {
+	first := errors.New("delivery unavailable")
+	for _, tt := range []struct {
+		name    string
+		install error
+		retry   error
+	}{
+		{"repeated delivery failure", nil, errors.New("delivery unavailable")},
+		{"installation and new delivery failure", errors.New("installation rejected"), errors.New("connection closed")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			download := errors.Join(tt.install, lpa.ErrNotificationPending, first)
+			err := &notificationRetryError{install: tt.install, download: download, retry: tt.retry}
+			want := errors.Join(tt.install, lpa.ErrNotificationPending, tt.retry).Error()
+			if got := err.Error(); got != want {
+				t.Errorf("Error() = %q, want %q", got, want)
+			}
+			for _, cause := range []error{tt.install, first, tt.retry, lpa.ErrNotificationPending} {
+				if cause != nil && !errors.Is(err, cause) {
+					t.Errorf("retry error lost cause %v", cause)
+				}
 			}
 		})
 	}

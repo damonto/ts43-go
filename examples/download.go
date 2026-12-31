@@ -59,7 +59,7 @@ func downloadTS43Profile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 	})
 	if result != nil && errors.Is(err, lpa.ErrNotificationPending) {
 		if retryErr := client.SendNotifications(); retryErr != nil {
-			return "", errors.Join(err, retryErr)
+			return "", &notificationRetryError{install: result.Valid(), download: err, retry: retryErr}
 		}
 		err = result.Valid()
 	}
@@ -82,6 +82,20 @@ func downloadTS43Profile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 		return "", err
 	}
 	return iccid, nil
+}
+
+// The installation result is final. Report the latest delivery attempt, while
+// keeping errors from both attempts available to errors.Is and errors.As.
+type notificationRetryError struct {
+	install, download, retry error
+}
+
+func (e *notificationRetryError) Error() string {
+	return errors.Join(e.install, lpa.ErrNotificationPending, e.retry).Error()
+}
+
+func (e *notificationRetryError) Unwrap() []error {
+	return []error{e.download, e.retry}
 }
 
 func ts43ActivationCode(cfg ts43.DownloadConfig) (*lpa.ActivationCode, error) {
