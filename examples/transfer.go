@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/damonto/euicc-go/lpa"
-	sgp22 "github.com/damonto/euicc-go/v2"
+	"github.com/damonto/euicc-go/sgp22"
 	"github.com/damonto/ts43-go"
 )
 
@@ -43,7 +43,7 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 			if err != nil {
 				return err
 			}
-			if err := deleteSourceProfile(reader, w, sourceClient, event); err != nil {
+			if err := deleteSourceProfile(ctx, reader, w, sourceClient, event); err != nil {
 				return err
 			}
 			result, transferErr = client.Continue(ctx, result, ts43.ContinueRequest{SourceProfileDeleted: true})
@@ -87,20 +87,16 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 }
 
 func downloadTS43DiscoveredProfile(ctx context.Context, reader *bufio.Reader, w io.Writer, client *lpa.Client, event ts43.SMDSDiscoveryEvent) (string, error) {
-	cfg, err := ts43SMDSDownloadConfig(reader, w, client, event)
+	cfg, err := ts43SMDSDownloadConfig(ctx, reader, w, client, event)
 	if err != nil {
 		return "", err
 	}
 	return downloadTS43Profile(ctx, reader, w, client, cfg)
 }
 
-func ts43SMDSDownloadConfig(reader *bufio.Reader, w io.Writer, client *lpa.Client, event ts43.SMDSDiscoveryEvent) (ts43.DownloadConfig, error) {
+func ts43SMDSDownloadConfig(ctx context.Context, reader *bufio.Reader, w io.Writer, client *lpa.Client, event ts43.SMDSDiscoveryEvent) (ts43.DownloadConfig, error) {
 	if event.TargetIMEI == "" {
 		return ts43.DownloadConfig{}, errors.New("target IMEI is required for SM-DS discovery")
-	}
-	imei, err := sgp22.NewIMEI(event.TargetIMEI)
-	if err != nil {
-		return ts43.DownloadConfig{}, fmt.Errorf("encode target IMEI: %w", err)
 	}
 	address, err := ts43SMDSAddress(reader, w, client)
 	if err != nil {
@@ -114,7 +110,7 @@ func ts43SMDSDownloadConfig(reader *bufio.Reader, w io.Writer, client *lpa.Clien
 	fmt.Fprintf(w, "target_imei=%s\n", event.TargetIMEI)
 	fmt.Fprintf(w, "smds=%s\n", address.Host)
 
-	entries, err := client.Discovery(address, imei)
+	entries, err := client.Discovery(ctx, address, lpa.DeviceInfo{IMEI: event.TargetIMEI}, "")
 	if err != nil {
 		return ts43.DownloadConfig{}, fmt.Errorf("discover SM-DS profiles: %w", err)
 	}

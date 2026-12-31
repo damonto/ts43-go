@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	sgp22 "github.com/damonto/euicc-go/v2"
+	"github.com/damonto/euicc-go/sgp22"
 	"github.com/damonto/ts43-go"
 )
 
@@ -264,29 +264,26 @@ func TestTS43ActivationCode(t *testing.T) {
 		cfg          ts43.DownloadConfig
 		wantSMDP     string
 		wantMatching string
-		wantIMEI     string
 		wantErr      bool
 	}{
 		{
 			name: "carrier activation code",
 			cfg: ts43.DownloadConfig{
-				ActivationCode: "LPA:1$smdp.example$matching",
+				ActivationCode: "LPA:1$smdp.example$MATCHING",
 				IMEI:           "123456789012345",
 			},
 			wantSMDP:     "smdp.example",
-			wantMatching: "matching",
-			wantIMEI:     "123456789012345",
+			wantMatching: "MATCHING",
 		},
 		{
 			name: "smdp and matching id",
 			cfg: ts43.DownloadConfig{
 				SMDPFQDN:   "https://smdp.example",
-				MatchingID: "event-id",
+				MatchingID: "EVENT-ID",
 				IMEI:       "123456789012345",
 			},
 			wantSMDP:     "smdp.example",
-			wantMatching: "event-id",
-			wantIMEI:     "123456789012345",
+			wantMatching: "EVENT-ID",
 		},
 		{
 			name:    "missing download address",
@@ -311,9 +308,6 @@ func TestTS43ActivationCode(t *testing.T) {
 			}
 			if got.MatchingID != tt.wantMatching {
 				t.Errorf("MatchingID = %q, want %q", got.MatchingID, tt.wantMatching)
-			}
-			if got.IMEI != tt.wantIMEI {
-				t.Errorf("IMEI = %q, want %q", got.IMEI, tt.wantIMEI)
 			}
 		})
 	}
@@ -376,18 +370,16 @@ func TestDeleteSourceProfile(t *testing.T) {
 	handleErr := errors.New("handle failed")
 
 	tests := []struct {
-		name         string
-		input        string
-		event        ts43.SourceProfileDeletionEvent
-		lists        [][]*sgp22.NotificationMetadata
-		disableErr   error
-		deleteErr    error
-		handleErr    error
-		wantErr      string
-		wantDecline  bool
-		wantDisabled []string
-		wantDeleted  []string
-		wantHandled  []sgp22.SequenceNumber
+		name        string
+		input       string
+		event       ts43.SourceProfileDeletionEvent
+		lists       [][]*sgp22.NotificationMetadata
+		deleteErr   error
+		handleErr   error
+		wantErr     string
+		wantDecline bool
+		wantDeleted []string
+		wantHandled []sgp22.SequenceNumber
 	}{
 		{
 			name:  "deletes source profile and sends matching delete notification",
@@ -404,8 +396,7 @@ func TestDeleteSourceProfile(t *testing.T) {
 					{SequenceNumber: 6, ProfileManagementOperation: sgp22.NotificationEventDelete, ICCID: sourceICCID},
 				},
 			},
-			wantDisabled: []string{sourceICCID.String()},
-			wantDeleted:  []string{sourceICCID.String()},
+			wantDeleted: []string{sourceICCID.String()},
 			wantHandled: []sgp22.SequenceNumber{
 				6,
 			},
@@ -437,14 +428,6 @@ func TestDeleteSourceProfile(t *testing.T) {
 			wantErr:   "delete source profile",
 		},
 		{
-			name:       "disable error",
-			input:      "y\n",
-			event:      ts43.SourceProfileDeletionEvent{ICCID: sourceICCID.String()},
-			lists:      [][]*sgp22.NotificationMetadata{{}},
-			disableErr: errors.New("disable failed"),
-			wantErr:    "disable source profile",
-		},
-		{
 			name:  "missing matching delete notification",
 			input: "y\n",
 			event: ts43.SourceProfileDeletionEvent{ICCID: sourceICCID.String()},
@@ -473,15 +456,14 @@ func TestDeleteSourceProfile(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := &fakeProfileDeletionClient{
-				lists:      tt.lists,
-				disableErr: tt.disableErr,
-				deleteErr:  tt.deleteErr,
-				handleErr:  tt.handleErr,
+				lists:     tt.lists,
+				deleteErr: tt.deleteErr,
+				handleErr: tt.handleErr,
 			}
 			reader := bufio.NewReader(bytes.NewBufferString(tt.input))
 			var out bytes.Buffer
 
-			err := deleteSourceProfile(reader, &out, fake, tt.event)
+			err := deleteSourceProfile(t.Context(), reader, &out, fake, tt.event)
 			if tt.wantDecline {
 				if !errors.Is(err, errSourceProfileDeletionDeclined) {
 					t.Errorf("deleteSourceProfile error = %v, want errSourceProfileDeletionDeclined", err)
@@ -499,9 +481,6 @@ func TestDeleteSourceProfile(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("deleteSourceProfile error = %v", err)
-			}
-			if !slices.Equal(fake.disabled, tt.wantDisabled) {
-				t.Errorf("disabled profiles = %v, want %v", fake.disabled, tt.wantDisabled)
 			}
 			if !slices.Equal(fake.deleted, tt.wantDeleted) {
 				t.Errorf("deleted profiles = %v, want %v", fake.deleted, tt.wantDeleted)
@@ -566,24 +545,21 @@ func TestHTTPSURL(t *testing.T) {
 type fakeProfileDeletionClient struct {
 	lists       [][]*sgp22.NotificationMetadata
 	listFilters [][]sgp22.NotificationEvent
-	disableErr  error
 	deleteErr   error
 	handleErr   error
-	disabled    []string
 	deleted     []string
 	handled     []sgp22.SequenceNumber
 }
 
-func (f *fakeProfileDeletionClient) DisableProfile(identifier any, refresh bool) error {
-	iccid, ok := identifier.(sgp22.ICCID)
-	if !ok {
-		return errors.New("identifier is not ICCID")
-	}
-	f.disabled = append(f.disabled, iccid.String())
-	if f.disableErr != nil {
-		return f.disableErr
-	}
+func (f *fakeProfileDeletionClient) ProfileDetails(iccid sgp22.ICCID) (*sgp22.ProfileInfo, error) {
+	return &sgp22.ProfileInfo{ICCID: iccid, ProfileState: sgp22.ProfileDisabled}, nil
+}
+func (f *fakeProfileDeletionClient) RemoveNotificationFromList(sgp22.SequenceNumber) error {
 	return nil
+}
+
+func (f *fakeProfileDeletionClient) DisableProfile(any, bool) error {
+	return errors.New("unexpected disable of disabled profile")
 }
 
 func (f *fakeProfileDeletionClient) DeleteProfile(identifier any) error {

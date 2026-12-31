@@ -2,26 +2,28 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
-	sgp22 "github.com/damonto/euicc-go/v2"
+	"github.com/damonto/euicc-go/sgp22"
 	"github.com/damonto/ts43-go"
 )
 
 var errSourceProfileDeletionDeclined = errors.New("source profile deletion declined")
 
 type profileDeletionClient interface {
-	DisableProfile(identifier any, refresh bool) error
-	DeleteProfile(identifier any) error
+	notificationClient
+	ProfileDetails(sgp22.ICCID) (*sgp22.ProfileInfo, error)
+	DisableProfile(any, bool) error
+	DeleteProfile(any) error
 	ListNotification(filters ...sgp22.NotificationEvent) ([]*sgp22.NotificationMetadata, error)
-	RetrieveNotificationList(searchCriteria any) ([]*sgp22.PendingNotification, error)
-	HandleNotification(pendingNotification *sgp22.PendingNotification) error
 }
 
-func deleteSourceProfile(reader *bufio.Reader, w io.Writer, client profileDeletionClient, event ts43.SourceProfileDeletionEvent) error {
+func deleteSourceProfile(ctx context.Context, reader *bufio.Reader, w io.Writer, client profileDeletionClient, event ts43.SourceProfileDeletionEvent) error {
 	if event.ICCID == "" {
 		return errors.New("source profile ICCID is required")
 	}
@@ -29,20 +31,41 @@ func deleteSourceProfile(reader *bufio.Reader, w io.Writer, client profileDeleti
 	if err != nil {
 		return fmt.Errorf("encode source ICCID: %w", err)
 	}
-	confirmed, err := confirmSourceProfileDeletion(reader, w, event.ICCID)
+	lastSequence, err := lastDeleteNotificationSequence(client)
+	if err != nil {
+		return err
+	}
+	profile, err := client.ProfileDetails(iccid)
+	if err != nil {
+		return fmt.Errorf("read source profile: %w", err)
+	}
+	if profile.ProfilePolicyRules.DeletionNotAllowed || (profile.ProfileState == sgp22.ProfileEnabled && profile.ProfilePolicyRules.DisablingNotAllowed) {
+		return sgp22.ErrPolicyNotAllowed
+	}
+	confirmed, err := confirmSourceProfileDeletion(reader, w, profile.ICCID.String())
 	if err != nil {
 		return err
 	}
 	if !confirmed {
 		return errSourceProfileDeletionDeclined
 	}
-
-	lastSequence, err := lastDeleteNotificationSequence(client)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := client.DisableProfile(iccid, false); err != nil {
-		return fmt.Errorf("disable source profile: %w", err)
+	switch profile.ProfileState {
+	case sgp22.ProfileEnabled:
+		if err := client.DisableProfile(iccid, true); err != nil {
+			return fmt.Errorf("disable source profile: %w", err)
+		}
+		if err := waitForDisabledProfile(ctx, client, iccid); err != nil {
+			return err
+		}
+	case sgp22.ProfileDisabled:
+	default:
+		return errors.New("unknown source profile state")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := client.DeleteProfile(iccid); err != nil {
 		return fmt.Errorf("delete source profile: %w", err)
@@ -53,9 +76,29 @@ func deleteSourceProfile(reader *bufio.Reader, w io.Writer, client profileDeleti
 	return nil
 }
 
+func waitForDisabledProfile(ctx context.Context, client profileDeletionClient, iccid sgp22.ICCID) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for source profile to disable: %w", errors.Join(ctx.Err(), lastErr))
+		case <-ticker.C:
+			profile, err := client.ProfileDetails(iccid)
+			lastErr = err
+			if err == nil && profile.ProfileState == sgp22.ProfileDisabled {
+				return nil
+			}
+		}
+	}
+}
+
 func confirmSourceProfileDeletion(reader *bufio.Reader, w io.Writer, iccid string) (bool, error) {
 	for {
-		answer, err := prompt(reader, w, fmt.Sprintf("Delete source profile %s? [y/N] ", iccid))
+		answer, err := prompt(reader, w, fmt.Sprintf("Permanently delete source profile %s and lose its cellular service? [y/N] ", iccid))
 		if err != nil {
 			return false, err
 		}

@@ -131,28 +131,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		}
 	}()
 
-	target, err := lpaccid.New()
+	targetReaders, err := sourceccid.ListReaders(ctx)
 	if err != nil {
-		return openCCIDError("target", err)
-	}
-	defer func() {
-		if closeErr := disconnectCCID(target); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close target reader: %w", closeErr))
-		}
-	}()
-
-	targetReaders, err := target.ListReaders()
-	if err != nil {
-		return fmt.Errorf("list target readers: %w", err)
+		return fmt.Errorf("target readers: %w", err)
 	}
 	targetReader, err := chooseReaderWithDefault(reader, stdout, targetReaders, opts.TargetReader, "target", defaultReaderIndex(targetReaders, sourceReader), sourceReader)
 	if err != nil {
 		return err
 	}
-	target.SetReader(targetReader)
 
 	lpaClient, err := lpa.New(&lpa.Options{
-		Channel: target,
+		Channel: lpaccid.NewWithReader(targetReader),
 		Logger:  logger,
 		Timeout: opts.Timeout,
 	})
@@ -166,16 +155,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 	}()
 
 	var sourceLPAClient *lpa.Client
-	var sourceLPAChannel lpaccid.CCID
 	defer func() {
 		if sourceLPAClient != nil {
 			if closeErr := sourceLPAClient.Close(); closeErr != nil {
 				err = errors.Join(err, fmt.Errorf("close source LPA client: %w", closeErr))
-			}
-		}
-		if sourceLPAChannel != nil {
-			if closeErr := disconnectCCID(sourceLPAChannel); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("close source LPA reader: %w", closeErr))
 			}
 		}
 	}()
@@ -191,24 +174,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		if err != nil {
 			return nil, fmt.Errorf("close source TS.43 reader before source LPA: %w", err)
 		}
-		channel, err := lpaccid.New()
-		if err != nil {
-			return nil, err
-		}
-		channel.SetReader(sourceReader)
 		sourceClient, err := lpa.New(&lpa.Options{
-			Channel: channel,
+			Channel: lpaccid.NewWithReader(sourceReader),
 			Logger:  logger,
 			Timeout: opts.Timeout,
 		})
 		if err != nil {
-			resultErr := fmt.Errorf("create source LPA client: %w", err)
-			if closeErr := disconnectCCID(channel); closeErr != nil {
-				resultErr = errors.Join(resultErr, fmt.Errorf("close source LPA reader: %w", closeErr))
-			}
-			return nil, resultErr
+			return nil, fmt.Errorf("create source LPA client: %w", err)
 		}
-		sourceLPAChannel = channel
 		sourceLPAClient = sourceClient
 		return sourceLPAClient, nil
 	}
@@ -352,18 +325,6 @@ func printReaders(w io.Writer) error {
 		fmt.Fprintln(w, readerDisplayName(i, readers[i]))
 	}
 	return nil
-}
-
-func disconnectCCID(channel lpaccid.CCID) error {
-	disconnecter, ok := channel.(interface{ Disconnect() error })
-	if !ok {
-		return nil
-	}
-	return disconnecter.Disconnect()
-}
-
-func openCCIDError(role string, err error) error {
-	return fmt.Errorf("open %s CCID context: %w", role, err)
 }
 
 func chooseReader(reader *bufio.Reader, w io.Writer, readers []string, requested, label string) (string, error) {

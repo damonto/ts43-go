@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/damonto/euicc-go/lpa"
-	sgp22 "github.com/damonto/euicc-go/v2"
+	"github.com/damonto/euicc-go/sgp22"
 	"github.com/damonto/ts43-go"
 )
 
@@ -24,27 +24,45 @@ func downloadTS43Profile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 		return "", err
 	}
 	result, err := client.DownloadProfile(ctx, ac, &lpa.DownloadOptions{
+		Device: lpa.DeviceInfo{IMEI: cfg.IMEI},
 		OnProgress: func(stage lpa.DownloadStage) {
 			fmt.Fprintln(w, stage)
 		},
-		OnConfirm: func(metadata *sgp22.ProfileInfo) bool {
+		Confirm: func(ctx context.Context, metadata *sgp22.ProfileInfo, strong bool) error {
+			if strong {
+				fmt.Fprintln(w, "Strong confirmation requires a trusted device prompt.")
+				return lpa.ErrPostponed
+			}
 			fmt.Fprintf(w, "Confirm download of profile %s with ICCID %s\n", metadata.ProfileName, metadata.ICCID)
-			answer, err := prompt(reader, w, "Download? [Y/n] ")
+			answer, err := prompt(reader, w, "Type yes to download: ")
 			if err != nil {
 				fmt.Fprintf(w, "read confirmation: %v\n", err)
-				return false
+				return lpa.ErrPostponed
 			}
-			return strings.ToLower(answer) != "n"
+			if ctx.Err() != nil {
+				return lpa.ErrPostponed
+			}
+			if strings.EqualFold(answer, "no") {
+				return lpa.ErrRejected
+			}
+			if strings.EqualFold(answer, "yes") {
+				return nil
+			}
+			return lpa.ErrPostponed
 		},
-		OnEnterConfirmationCode: func() string {
-			code, err := prompt(reader, w, "Confirmation code: ")
-			if err != nil {
-				fmt.Fprintf(w, "read confirmation code: %v\n", err)
-				return ""
+		GetConfirmationCode: func(ctx context.Context) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
-			return code
+			return prompt(reader, w, "Confirmation code: ")
 		},
 	})
+	if result != nil && errors.Is(err, lpa.ErrNotificationPending) {
+		if retryErr := client.SendNotifications(); retryErr != nil {
+			return "", errors.Join(err, retryErr)
+		}
+		err = result.Valid()
+	}
 	if err != nil {
 		return "", err
 	}
@@ -72,7 +90,6 @@ func ts43ActivationCode(cfg ts43.DownloadConfig) (*lpa.ActivationCode, error) {
 		if err := ac.UnmarshalText([]byte(cfg.ActivationCode)); err != nil {
 			return nil, err
 		}
-		ac.IMEI = cfg.IMEI
 		return &ac, nil
 	}
 	if cfg.SMDPFQDN == "" {
@@ -85,7 +102,6 @@ func ts43ActivationCode(cfg ts43.DownloadConfig) (*lpa.ActivationCode, error) {
 	return &lpa.ActivationCode{
 		SMDP:       address,
 		MatchingID: cfg.MatchingID,
-		IMEI:       cfg.IMEI,
 	}, nil
 }
 
@@ -153,6 +169,7 @@ func notificationsAfter(notifications []*sgp22.NotificationMetadata, lastSequenc
 }
 
 type notificationClient interface {
+	RemoveNotificationFromList(sgp22.SequenceNumber) error
 	RetrieveNotificationList(searchCriteria any) ([]*sgp22.PendingNotification, error)
 	HandleNotification(pendingNotification *sgp22.PendingNotification) error
 }
@@ -168,5 +185,5 @@ func sendNotification(client notificationClient, sequenceNumber sgp22.SequenceNu
 	if err := client.HandleNotification(notifications[0]); err != nil {
 		return fmt.Errorf("handle notification %d: %w", sequenceNumber, err)
 	}
-	return nil
+	return client.RemoveNotificationFromList(sequenceNumber)
 }
