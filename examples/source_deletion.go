@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,10 +18,10 @@ var errSourceProfileDeletionDeclined = errors.New("source profile deletion decli
 
 type profileDeletionClient interface {
 	notificationClient
-	ProfileDetails(sgp22.ICCID) (*sgp22.ProfileInfo, error)
-	DisableProfile(any, bool) error
-	DeleteProfile(any) error
-	ListNotification(filters ...sgp22.NotificationEvent) ([]*sgp22.NotificationMetadata, error)
+	ProfileDetails(ctx context.Context, iccid sgp22.ICCID) (*sgp22.ProfileInfo, error)
+	DisableProfile(ctx context.Context, identifier any, refresh bool) error
+	DeleteProfile(ctx context.Context, identifier any) error
+	ListNotification(ctx context.Context, filters ...sgp22.NotificationEvent) ([]*sgp22.NotificationMetadata, error)
 }
 
 func deleteSourceProfile(ctx context.Context, reader *bufio.Reader, w io.Writer, client profileDeletionClient, event ts43.SourceProfileDeletionEvent) error {
@@ -31,11 +32,11 @@ func deleteSourceProfile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 	if err != nil {
 		return fmt.Errorf("encode source ICCID: %w", err)
 	}
-	lastSequence, err := lastDeleteNotificationSequence(client)
+	lastSequence, err := lastDeleteNotificationSequence(ctx, client)
 	if err != nil {
 		return err
 	}
-	profile, err := client.ProfileDetails(iccid)
+	profile, err := client.ProfileDetails(ctx, iccid)
 	if err != nil {
 		return fmt.Errorf("read source profile: %w", err)
 	}
@@ -54,7 +55,7 @@ func deleteSourceProfile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 	}
 	switch profile.ProfileState {
 	case sgp22.ProfileEnabled:
-		if err := client.DisableProfile(iccid, true); err != nil {
+		if err := client.DisableProfile(ctx, iccid, true); err != nil {
 			return fmt.Errorf("disable source profile: %w", err)
 		}
 		if err := waitForDisabledProfile(ctx, client, iccid); err != nil {
@@ -67,13 +68,10 @@ func deleteSourceProfile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := client.DeleteProfile(iccid); err != nil {
+	if err := client.DeleteProfile(ctx, iccid); err != nil {
 		return fmt.Errorf("delete source profile: %w", err)
 	}
-	if err := sendDeleteNotificationsAfter(client, lastSequence, iccid); err != nil {
-		return err
-	}
-	return nil
+	return sendDeleteNotificationsAfter(ctx, client, lastSequence, iccid)
 }
 
 func waitForDisabledProfile(ctx context.Context, client profileDeletionClient, iccid sgp22.ICCID) error {
@@ -87,7 +85,7 @@ func waitForDisabledProfile(ctx context.Context, client profileDeletionClient, i
 		case <-ctx.Done():
 			return fmt.Errorf("wait for source profile to disable: %w", errors.Join(ctx.Err(), lastErr))
 		case <-ticker.C:
-			profile, err := client.ProfileDetails(iccid)
+			profile, err := client.ProfileDetails(ctx, iccid)
 			lastErr = err
 			if err == nil && profile.ProfileState == sgp22.ProfileDisabled {
 				return nil
@@ -113,28 +111,25 @@ func confirmSourceProfileDeletion(reader *bufio.Reader, w io.Writer, iccid strin
 	}
 }
 
-func lastDeleteNotificationSequence(client profileDeletionClient) (sgp22.SequenceNumber, error) {
-	notifications, err := client.ListNotification(sgp22.NotificationEventDelete)
+func lastDeleteNotificationSequence(ctx context.Context, client profileDeletionClient) (sgp22.SequenceNumber, error) {
+	notifications, err := client.ListNotification(ctx, sgp22.NotificationEventDelete)
 	if err != nil {
 		return 0, fmt.Errorf("list delete notifications before source deletion: %w", err)
 	}
 	return maxNotificationSequence(notifications), nil
 }
 
-func sendDeleteNotificationsAfter(client profileDeletionClient, lastSequence sgp22.SequenceNumber, iccid sgp22.ICCID) error {
-	notifications, err := client.ListNotification(sgp22.NotificationEventDelete)
+func sendDeleteNotificationsAfter(ctx context.Context, client profileDeletionClient, lastSequence sgp22.SequenceNumber, iccid sgp22.ICCID) error {
+	notifications, err := client.ListNotification(ctx, sgp22.NotificationEventDelete)
 	if err != nil {
 		return fmt.Errorf("list delete notifications after source deletion: %w", err)
 	}
 	var sent bool
 	for _, notification := range notificationsAfter(notifications, lastSequence) {
-		if notification.ProfileManagementOperation != sgp22.NotificationEventDelete {
+		if notification.ProfileManagementOperation != sgp22.NotificationEventDelete || !bytes.Equal(notification.ICCID, iccid) {
 			continue
 		}
-		if notification.ICCID.String() != iccid.String() {
-			continue
-		}
-		if err := sendNotification(client, notification.SequenceNumber); err != nil {
+		if err := sendNotification(ctx, client, notification.SequenceNumber); err != nil {
 			return err
 		}
 		sent = true

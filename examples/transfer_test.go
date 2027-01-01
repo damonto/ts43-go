@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/damonto/euicc-go/lpa"
+	"github.com/damonto/euicc-go/sgp22"
 	"github.com/damonto/ts43-go"
 )
 
@@ -82,7 +84,11 @@ func TestRunTransferPropagatesContinuationErrors(t *testing.T) {
 				t.Fatalf("New() error = %v", err)
 			}
 			reader := bufio.NewReader(strings.NewReader(tt.input))
-			err = runTransfer(t.Context(), reader, io.Discard, client, transferReaders{sourceLPA: func() (*lpa.Client, error) {
+			ctx := t.Context()
+			err = runTransfer(ctx, reader, io.Discard, client, transferReaders{sourceLPA: func(got context.Context) (*lpa.Client, error) {
+				if got != ctx {
+					t.Error("source LPA factory lost the transfer context")
+				}
 				return nil, sourceLPAErr
 			}})
 			if !errors.Is(err, tt.wantErr) {
@@ -96,6 +102,96 @@ func TestRunTransferPropagatesContinuationErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSelectSMDSProfile(t *testing.T) {
+	entries := []sgp22.EventEntry{
+		{EventID: "first", Address: "first.example"},
+		{EventID: "second", Address: "second.example"},
+	}
+	for _, tt := range []struct {
+		name    string
+		entries []sgp22.EventEntry
+		input   string
+		want    sgp22.EventEntry
+	}{
+		{"single entry", entries[:1], "", entries[0]},
+		{"choose second entry", entries, "3\n2\n", entries[1]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := selectSMDSProfile(t.Context(), bufio.NewReader(strings.NewReader(tt.input)), io.Discard, tt.entries)
+			if err != nil || got.EventID != tt.want.EventID || got.Address != tt.want.Address {
+				t.Fatalf("selected event = %+v, want %+v, err = %v", got, tt.want, err)
+			}
+		})
+	}
+}
+
+type smdsTestProcessor func(context.Context, sgp22.EventEntry, *lpa.DownloadOptions) (*lpa.ProfileResult, error)
+
+func (process smdsTestProcessor) ProcessEvent(ctx context.Context, entry sgp22.EventEntry, opts *lpa.DownloadOptions) (*lpa.ProfileResult, error) {
+	return process(ctx, entry, opts)
+}
+
+func TestProcessSMDSEvent(t *testing.T) {
+	first := sgp22.EventEntry{Address: "alternate.example", EventID: "discovery"}
+	selected := sgp22.EventEntry{Address: "dp.example", EventID: "download", SourceOID: "1.2.3", EventType: sgp22.EventDownload}
+	opts := &lpa.DownloadOptions{Device: lpa.DeviceInfo{IMEI: "222222222222222"}}
+	receipt := &lpa.ProfileResult{Installed: true, Installation: &sgp22.LoadBoundProfilePackageResponse{}}
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"cascaded download", nil},
+		{"receipt with pending notification", &lpa.OperationError{Notification: errors.New("delivery unavailable")}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			var calls []sgp22.EventEntry
+			process := smdsTestProcessor(func(gotCtx context.Context, entry sgp22.EventEntry, gotOpts *lpa.DownloadOptions) (*lpa.ProfileResult, error) {
+				if gotCtx != ctx || gotOpts != opts {
+					t.Fatal("discovery lost the download context or options")
+				}
+				calls = append(calls, entry)
+				if len(calls) == 1 {
+					return &lpa.ProfileResult{Events: []sgp22.EventEntry{{Address: "unused.example", EventID: "unused"}, selected}}, nil
+				}
+				return receipt, tt.err
+			})
+			got, err := processSMDSEvent(ctx, bufio.NewReader(strings.NewReader("2\n")), io.Discard, process, first, opts)
+			if got != receipt || err != tt.err || !reflect.DeepEqual(calls, []sgp22.EventEntry{first, selected}) {
+				t.Fatalf("processed events = %+v, result = %v, error = %v", calls, got, err)
+			}
+		})
+	}
+	t.Run("discovery cycle", func(t *testing.T) {
+		var calls int
+		process := smdsTestProcessor(func(context.Context, sgp22.EventEntry, *lpa.DownloadOptions) (*lpa.ProfileResult, error) {
+			calls++
+			if calls > 1 {
+				t.Fatal("contacted a repeated event")
+			}
+			again := first
+			again.Address = strings.ToUpper(first.Address)
+			return &lpa.ProfileResult{Events: []sgp22.EventEntry{again}}, nil
+		})
+		if _, err := processSMDSEvent(t.Context(), nil, io.Discard, process, first, opts); err == nil || calls != 1 {
+			t.Fatalf("calls = %d, error = %v", calls, err)
+		}
+	})
+	t.Run("canceled before the next selection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		process := smdsTestProcessor(func(context.Context, sgp22.EventEntry, *lpa.DownloadOptions) (*lpa.ProfileResult, error) {
+			cancel()
+			return &lpa.ProfileResult{Events: []sgp22.EventEntry{first, selected}}, nil
+		})
+		var output strings.Builder
+		_, err := processSMDSEvent(ctx, bufio.NewReader(strings.NewReader("")), &output, process, first, opts)
+		if !errors.Is(err, context.Canceled) || output.Len() != 0 {
+			t.Fatalf("output = %q, error = %v", output.String(), err)
+		}
+	})
 }
 
 type transferTestDoer func(*http.Request) (*http.Response, error)

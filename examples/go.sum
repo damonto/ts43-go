@@ -1,5 +1,5 @@
-github.com/damonto/euicc-go v1.2.1-0.20261231061929-b2fd8516fae1 h1:zSLnTFNqzccY7HzpldmLsoEAe5c063dqs7HuSVowg4U=
-github.com/damonto/euicc-go v1.2.1-0.20261231061929-b2fd8516fae1/go.mod h1:pDcmhN1wBSb2gudsB1oG1mHHHmz1/Msz5//UUt+f6Sg=
+github.com/damonto/euicc-go v1.2.1-0.20270101133341-2e899a7d1742 h1:jzbx/0lJNr+qJMUmtPYzf67//mOqlwizVM9MMHMGHfU=
+github.com/damonto/euicc-go v1.2.1-0.20270101133341-2e899a7d1742/go.mod h1:pDcmhN1wBSb2gudsB1oG1mHHHmz1/Msz5//UUt+f6Sg=
 github.com/damonto/wwan-go v0.2.0 h1:mJ1AA6ObXCIQ3Dnns7ALq60FMpii+9dM+etByjRio/4=
 github.com/damonto/wwan-go v0.2.0/go.mod h1:SSCcR5taICO7ce3Uqz2VyZDx66UTchy0YO8NQZiNeiE=
 github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=

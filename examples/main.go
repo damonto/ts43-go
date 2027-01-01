@@ -119,7 +119,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		return err
 	}
 
-	lpaClient, err := lpa.New(&lpa.Options{
+	lpaClient, err := lpa.New(ctx, &lpa.Options{
 		Channel: lpaccid.NewWithReader(targetReader),
 		Logger:  logger,
 		Timeout: opts.Timeout,
@@ -158,7 +158,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 			}
 		}
 	}()
-	sourceLPA := func() (*lpa.Client, error) {
+	sourceLPA := func(ctx context.Context) (*lpa.Client, error) {
 		if sourceLPAClient != nil {
 			return sourceLPAClient, nil
 		}
@@ -166,7 +166,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		if err != nil {
 			return nil, fmt.Errorf("close source TS.43 reader before source LPA: %w", err)
 		}
-		sourceClient, err := lpa.New(&lpa.Options{
+		sourceClient, err := lpa.New(ctx, &lpa.Options{
 			Channel: lpaccid.NewWithReader(sourceReader),
 			Logger:  logger,
 			Timeout: opts.Timeout,
@@ -179,7 +179,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 	}
 
 	if opts.TargetDevice.EID == "" {
-		eid, err := lpaClient.EID()
+		eid, err := lpaClient.EID(ctx)
 		if err != nil {
 			return fmt.Errorf("read target EID: %w", err)
 		}

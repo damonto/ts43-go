@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/damonto/euicc-go/lpa"
@@ -16,7 +15,7 @@ import (
 )
 
 type transferReaders struct {
-	sourceLPA func() (*lpa.Client, error)
+	sourceLPA func(context.Context) (*lpa.Client, error)
 	targetLPA *lpa.Client
 	targetSIM *readerChannel
 }
@@ -31,6 +30,7 @@ func (readers transferReaders) retry(ctx context.Context, client *ts43.Client, r
 }
 
 func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client *ts43.Client, readers transferReaders) error {
+	installer := profileInstaller{client: readers.targetLPA, reader: reader, out: w}
 	result, transferErr := client.Transfer(ctx)
 	for {
 		if transferErr != nil {
@@ -64,7 +64,7 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 			if readers.sourceLPA == nil {
 				return errors.New("source LPA client factory is required")
 			}
-			sourceClient, err := readers.sourceLPA()
+			sourceClient, err := readers.sourceLPA(ctx)
 			if err != nil {
 				return err
 			}
@@ -73,13 +73,13 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 			}
 			result, transferErr = client.Continue(ctx, result, ts43.ContinueRequest{SourceProfileDeleted: true})
 		case ts43.DownloadReadyEvent:
-			iccid, err := downloadTS43Profile(ctx, reader, w, readers.targetLPA, event.Config)
+			iccid, err := installer.download(ctx, event.Config)
 			if err != nil {
 				return err
 			}
 			result, transferErr = client.CompleteActivation(ctx, result, ts43.ActivationResult{ICCID: iccid})
 		case ts43.SMDSDiscoveryEvent:
-			iccid, err := downloadTS43DiscoveredProfile(ctx, reader, w, readers.targetLPA, event)
+			iccid, err := installer.discover(ctx, event)
 			if err != nil {
 				return err
 			}
@@ -108,56 +108,64 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 	}
 }
 
-func downloadTS43DiscoveredProfile(ctx context.Context, reader *bufio.Reader, w io.Writer, client *lpa.Client, event ts43.SMDSDiscoveryEvent) (string, error) {
-	cfg, err := ts43SMDSDownloadConfig(ctx, reader, w, client, event)
+func (installer profileInstaller) discover(ctx context.Context, event ts43.SMDSDiscoveryEvent) (string, error) {
+	if event.TargetIMEI == "" {
+		return "", errors.New("target IMEI is required for SM-DS discovery")
+	}
+	address, err := ts43SMDSAddress(ctx, installer.reader, installer.out, installer.client)
 	if err != nil {
 		return "", err
 	}
-	return downloadTS43Profile(ctx, reader, w, client, cfg)
+
+	fmt.Fprintln(installer.out)
+	fmt.Fprintln(installer.out, "Carrier requested delayed download through SM-DS discovery.")
+	fmt.Fprintf(installer.out, "source_iccid=%s\n", event.SourceICCID)
+	fmt.Fprintf(installer.out, "target_eid=%s\n", event.TargetEID)
+	fmt.Fprintf(installer.out, "target_imei=%s\n", event.TargetIMEI)
+	fmt.Fprintf(installer.out, "smds=%s\n", address.Host)
+
+	device := lpa.DeviceInfo{IMEI: event.TargetIMEI}
+	entries, err := installer.client.Discovery(ctx, address, device, "")
+	if err != nil {
+		return "", fmt.Errorf("discover SM-DS profiles: %w", err)
+	}
+	entry, err := selectSMDSProfile(ctx, installer.reader, installer.out, entries)
+	if err != nil {
+		return "", err
+	}
+	return installer.install(ctx, device, "", func(opts *lpa.DownloadOptions) (*lpa.ProfileResult, error) {
+		return processSMDSEvent(ctx, installer.reader, installer.out, installer.client, entry, opts)
+	})
 }
 
-func ts43SMDSDownloadConfig(ctx context.Context, reader *bufio.Reader, w io.Writer, client *lpa.Client, event ts43.SMDSDiscoveryEvent) (ts43.DownloadConfig, error) {
-	if event.TargetIMEI == "" {
-		return ts43.DownloadConfig{}, errors.New("target IMEI is required for SM-DS discovery")
-	}
-	address, err := ts43SMDSAddress(reader, w, client)
-	if err != nil {
-		return ts43.DownloadConfig{}, err
-	}
-
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Carrier requested delayed download through SM-DS discovery.")
-	fmt.Fprintf(w, "source_iccid=%s\n", event.SourceICCID)
-	fmt.Fprintf(w, "target_eid=%s\n", event.TargetEID)
-	fmt.Fprintf(w, "target_imei=%s\n", event.TargetIMEI)
-	fmt.Fprintf(w, "smds=%s\n", address.Host)
-
-	entries, err := client.Discovery(ctx, address, lpa.DeviceInfo{IMEI: event.TargetIMEI}, "")
-	if err != nil {
-		return ts43.DownloadConfig{}, fmt.Errorf("discover SM-DS profiles: %w", err)
-	}
-	if len(entries) == 0 {
-		return ts43.DownloadConfig{}, errors.New("SM-DS returned no profiles")
-	}
-	entry, err := selectSMDSProfile(reader, w, entries)
-	if err != nil {
-		return ts43.DownloadConfig{}, err
-	}
-	if entry.Address == "" {
-		return ts43.DownloadConfig{}, errors.New("discovered profile does not contain an SM-DP+ address")
-	}
-	if entry.EventID == "" {
-		return ts43.DownloadConfig{}, errors.New("discovered profile does not contain an event ID")
-	}
-	return ts43.DownloadConfig{
-		SMDPFQDN:   entry.Address,
-		MatchingID: entry.EventID,
-		IMEI:       event.TargetIMEI,
-	}, nil
+type smdsEventProcessor interface {
+	ProcessEvent(ctx context.Context, entry sgp22.EventEntry, opts *lpa.DownloadOptions) (*lpa.ProfileResult, error)
 }
 
-func ts43SMDSAddress(reader *bufio.Reader, w io.Writer, client *lpa.Client) (*url.URL, error) {
-	addresses, err := client.EUICCConfiguredAddresses()
+func processSMDSEvent(ctx context.Context, reader *bufio.Reader, w io.Writer, client smdsEventProcessor, entry sgp22.EventEntry, opts *lpa.DownloadOptions) (*lpa.ProfileResult, error) {
+	visited := make(map[[3]string]bool)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key := [3]string{strings.ToLower(entry.Address), entry.SourceOID, entry.EventID}
+		if visited[key] {
+			return nil, errors.New("SM-DS returned a previously selected event")
+		}
+		visited[key] = true
+		result, err := client.ProcessEvent(ctx, entry, opts)
+		if err != nil || result == nil || result.Events == nil {
+			return result, err
+		}
+		entry, err = selectSMDSProfile(ctx, reader, w, result.Events)
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func ts43SMDSAddress(ctx context.Context, reader *bufio.Reader, w io.Writer, client *lpa.Client) (*url.URL, error) {
+	addresses, err := client.EUICCConfiguredAddresses(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read eUICC configured addresses: %w", err)
 	}
@@ -191,28 +199,34 @@ func httpsURL(address string) (*url.URL, error) {
 	return &url.URL{Scheme: "https", Host: address}, nil
 }
 
-func selectSMDSProfile(reader *bufio.Reader, w io.Writer, entries []*sgp22.EventEntry) (*sgp22.EventEntry, error) {
-	if len(entries) == 1 {
+func selectSMDSProfile(ctx context.Context, reader *bufio.Reader, w io.Writer, entries []sgp22.EventEntry) (sgp22.EventEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return sgp22.EventEntry{}, err
+	}
+	switch len(entries) {
+	case 0:
+		return sgp22.EventEntry{}, errors.New("SM-DS returned no profiles")
+	case 1:
 		entry := entries[0]
 		fmt.Fprintf(w, "Discovered profile: %s, URL: %s\n", entry.EventID, entry.Address)
 		return entry, nil
 	}
-	for i := range len(entries) {
-		entry := entries[i]
-		fmt.Fprintf(w, "%d. EventID: %s, URL: %s\n", i+1, entry.EventID, entry.Address)
+	for index, entry := range entries {
+		fmt.Fprintf(w, "%d. EventID: %s, URL: %s\n", index+1, entry.EventID, entry.Address)
 	}
-	for {
+	for ctx.Err() == nil {
 		answer, err := prompt(reader, w, "Profile number: ")
 		if err != nil {
-			return nil, err
+			return sgp22.EventEntry{}, err
 		}
-		index, err := strconv.Atoi(answer)
-		if err != nil || index < 1 || index > len(entries) {
+		index, err := parsePositiveIndex(answer, len(entries))
+		if err != nil {
 			fmt.Fprintln(w, "Choose one of the discovered profiles.")
 			continue
 		}
-		return entries[index-1], nil
+		return entries[index], nil
 	}
+	return sgp22.EventEntry{}, ctx.Err()
 }
 
 func ts43UserInput(reader *bufio.Reader, w io.Writer, event ts43.UserInputEvent) (*ts43.UserInputResult, error) {

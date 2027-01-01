@@ -2,33 +2,72 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/damonto/euicc-go/lpa"
 	"github.com/damonto/euicc-go/sgp22"
 	"github.com/damonto/ts43-go"
 )
 
-func downloadTS43Profile(ctx context.Context, reader *bufio.Reader, w io.Writer, client *lpa.Client, cfg ts43.DownloadConfig) (string, error) {
+type profileInstaller struct {
+	client *lpa.Client
+	reader *bufio.Reader
+	out    io.Writer
+}
+
+func (installer profileInstaller) download(ctx context.Context, cfg ts43.DownloadConfig) (string, error) {
 	ac, err := ts43ActivationCode(cfg)
 	if err != nil {
 		return "", err
 	}
-	lastSequence, err := lastNotificationSequence(client)
+	device := lpa.DeviceInfo{IMEI: cfg.IMEI}
+	return installer.install(ctx, device, cfg.ProfileICCID, func(opts *lpa.DownloadOptions) (*lpa.ProfileResult, error) {
+		return installer.client.DownloadProfile(ctx, ac, opts)
+	})
+}
+
+func (installer profileInstaller) install(ctx context.Context, device lpa.DeviceInfo, fallbackICCID string, download func(*lpa.DownloadOptions) (*lpa.ProfileResult, error)) (string, error) {
+	lastSequence, err := lastNotificationSequence(ctx, installer.client)
 	if err != nil {
 		return "", err
 	}
-	result, err := client.DownloadProfile(ctx, ac, &lpa.DownloadOptions{
-		Device: lpa.DeviceInfo{IMEI: cfg.IMEI},
+	result, err := download(downloadOptions(installer.reader, installer.out, device))
+	if result != nil && err != nil {
+		err = retryDownloadNotifications(ctx, err, installer.client.SendNotifications)
+	}
+	if err != nil {
+		return "", err
+	}
+	iccid, err := installedICCID(installer.reader, installer.out, fallbackICCID, result)
+	if err != nil {
+		return "", err
+	}
+	if err := installer.client.EnableProfile(ctx, iccid, true); err != nil {
+		return "", fmt.Errorf("enable profile: %w", err)
+	}
+	if err := sendNotificationsAfter(ctx, installer.client, lastSequence); err != nil {
+		return "", err
+	}
+	return iccid.String(), nil
+}
+
+func downloadOptions(reader *bufio.Reader, w io.Writer, device lpa.DeviceInfo) *lpa.DownloadOptions {
+	return &lpa.DownloadOptions{
+		Device: device,
 		OnProgress: func(stage lpa.DownloadStage) {
 			fmt.Fprintln(w, stage)
 		},
 		Confirm: func(ctx context.Context, metadata *sgp22.ProfileInfo, strong bool) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if strong {
 				fmt.Fprintln(w, "Strong confirmation requires a trusted device prompt.")
 				return lpa.ErrPostponed
@@ -36,19 +75,16 @@ func downloadTS43Profile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 			fmt.Fprintf(w, "Confirm download of profile %s with ICCID %s\n", metadata.ProfileName, metadata.ICCID)
 			answer, err := prompt(reader, w, "Type yes to download: ")
 			if err != nil {
-				fmt.Fprintf(w, "read confirmation: %v\n", err)
-				return lpa.ErrPostponed
+				return fmt.Errorf("%w: read confirmation: %w", lpa.ErrPostponed, err)
 			}
-			if ctx.Err() != nil {
-				return lpa.ErrPostponed
-			}
-			if strings.EqualFold(answer, "no") {
-				return lpa.ErrRejected
-			}
-			if strings.EqualFold(answer, "yes") {
+			switch strings.ToLower(answer) {
+			case "yes":
 				return nil
+			case "no":
+				return lpa.ErrRejected
+			default:
+				return lpa.ErrPostponed
 			}
-			return lpa.ErrPostponed
 		},
 		GetConfirmationCode: func(ctx context.Context) (string, error) {
 			if err := ctx.Err(); err != nil {
@@ -56,46 +92,35 @@ func downloadTS43Profile(ctx context.Context, reader *bufio.Reader, w io.Writer,
 			}
 			return prompt(reader, w, "Confirmation code: ")
 		},
-	})
-	if result != nil && errors.Is(err, lpa.ErrNotificationPending) {
-		if retryErr := client.SendNotifications(); retryErr != nil {
-			return "", &notificationRetryError{install: result.Valid(), download: err, retry: retryErr}
-		}
-		err = result.Valid()
 	}
-	if err != nil {
-		return "", err
-	}
+}
 
-	iccid, err := installedICCID(reader, w, cfg, result)
-	if err != nil {
-		return "", err
+func retryDownloadNotifications(ctx context.Context, downloadErr error, sendNotifications func(context.Context) error) error {
+	failure, ok := downloadErr.(*lpa.OperationError)
+	if !ok || failure.Notification == nil {
+		return downloadErr
 	}
-	encodedICCID, err := sgp22.NewICCID(iccid)
-	if err != nil {
-		return "", fmt.Errorf("encode installed ICCID: %w", err)
+	if err := sendNotifications(ctx); err != nil {
+		latest := *failure
+		latest.Notification = err
+		return &notificationRetryError{latest: &latest, previous: downloadErr}
 	}
-	if err := client.EnableProfile(encodedICCID, true); err != nil {
-		return "", fmt.Errorf("enable profile: %w", err)
-	}
-	if err := sendNotificationsAfter(client, lastSequence); err != nil {
-		return "", err
-	}
-	return iccid, nil
+	return failure.WithoutNotification()
 }
 
 // The installation result is final. Report the latest delivery attempt, while
 // keeping errors from both attempts available to errors.Is and errors.As.
 type notificationRetryError struct {
-	install, download, retry error
+	latest   *lpa.OperationError
+	previous error
 }
 
 func (e *notificationRetryError) Error() string {
-	return errors.Join(e.install, lpa.ErrNotificationPending, e.retry).Error()
+	return e.latest.Error()
 }
 
 func (e *notificationRetryError) Unwrap() []error {
-	return []error{e.download, e.retry}
+	return []error{e.latest, e.previous}
 }
 
 func ts43ActivationCode(cfg ts43.DownloadConfig) (*lpa.ActivationCode, error) {
@@ -119,20 +144,29 @@ func ts43ActivationCode(cfg ts43.DownloadConfig) (*lpa.ActivationCode, error) {
 	}, nil
 }
 
-func installedICCID(reader *bufio.Reader, w io.Writer, cfg ts43.DownloadConfig, result *sgp22.LoadBoundProfilePackageResponse) (string, error) {
-	if result != nil && result.Notification != nil {
-		if iccid := result.Notification.ICCID.String(); iccid != "" {
-			return iccid, nil
+func installedICCID(reader *bufio.Reader, w io.Writer, fallback string, result *lpa.ProfileResult) (sgp22.ICCID, error) {
+	if result == nil || !result.Installed || result.Installation == nil {
+		return nil, errors.New("eUICC did not confirm profile installation")
+	}
+	if notification := result.Installation.Notification; notification != nil && len(notification.ICCID) > 0 {
+		return notification.ICCID, nil
+	}
+	if fallback == "" {
+		answer, err := prompt(reader, w, "Installed ICCID: ")
+		if err != nil {
+			return nil, err
 		}
+		fallback = answer
 	}
-	if cfg.ProfileICCID != "" {
-		return cfg.ProfileICCID, nil
+	iccid, err := sgp22.NewICCID(fallback)
+	if err != nil {
+		return nil, fmt.Errorf("encode installed ICCID: %w", err)
 	}
-	return prompt(reader, w, "Installed ICCID: ")
+	return iccid, nil
 }
 
-func lastNotificationSequence(client *lpa.Client) (sgp22.SequenceNumber, error) {
-	notifications, err := client.ListNotification()
+func lastNotificationSequence(ctx context.Context, client *lpa.Client) (sgp22.SequenceNumber, error) {
+	notifications, err := client.ListNotification(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("list notifications before download: %w", err)
 	}
@@ -140,22 +174,23 @@ func lastNotificationSequence(client *lpa.Client) (sgp22.SequenceNumber, error) 
 }
 
 func maxNotificationSequence(notifications []*sgp22.NotificationMetadata) sgp22.SequenceNumber {
-	var maxSequence sgp22.SequenceNumber
+	const emptyQueue sgp22.SequenceNumber = -1
+	maxSequence := emptyQueue
 	for _, notification := range notifications {
-		if notification != nil && notification.SequenceNumber > maxSequence {
-			maxSequence = notification.SequenceNumber
+		if notification != nil {
+			maxSequence = max(maxSequence, notification.SequenceNumber)
 		}
 	}
 	return maxSequence
 }
 
-func sendNotificationsAfter(client *lpa.Client, lastSequence sgp22.SequenceNumber) error {
-	notifications, err := client.ListNotification()
+func sendNotificationsAfter(ctx context.Context, client *lpa.Client, lastSequence sgp22.SequenceNumber) error {
+	notifications, err := client.ListNotification(ctx)
 	if err != nil {
 		return fmt.Errorf("list notifications after enable: %w", err)
 	}
 	for _, notification := range notificationsAfter(notifications, lastSequence) {
-		if err := sendNotification(client, notification.SequenceNumber); err != nil {
+		if err := sendNotification(ctx, client, notification.SequenceNumber); err != nil {
 			return err
 		}
 	}
@@ -169,35 +204,39 @@ func notificationsAfter(notifications []*sgp22.NotificationMetadata, lastSequenc
 			out = append(out, notification)
 		}
 	}
-	slices.SortFunc(out, func(a, b *sgp22.NotificationMetadata) int {
-		switch {
-		case a.SequenceNumber < b.SequenceNumber:
-			return -1
-		case a.SequenceNumber > b.SequenceNumber:
-			return 1
-		default:
-			return 0
-		}
+	slices.SortFunc(out, func(left, right *sgp22.NotificationMetadata) int {
+		return cmp.Compare(left.SequenceNumber, right.SequenceNumber)
 	})
 	return out
 }
 
 type notificationClient interface {
-	RemoveNotificationFromList(sgp22.SequenceNumber) error
-	RetrieveNotificationList(searchCriteria any) ([]*sgp22.PendingNotification, error)
-	HandleNotification(pendingNotification *sgp22.PendingNotification) error
+	RemoveNotificationFromList(ctx context.Context, sequenceNumber sgp22.SequenceNumber) error
+	RetrieveNotificationList(ctx context.Context, searchCriteria any) ([]*sgp22.PendingNotification, error)
+	HandleNotification(ctx context.Context, pendingNotification *sgp22.PendingNotification) error
 }
 
-func sendNotification(client notificationClient, sequenceNumber sgp22.SequenceNumber) error {
-	notifications, err := client.RetrieveNotificationList(sequenceNumber)
+// Once the server accepts delivery, the card still needs a bounded cleanup
+// window to acknowledge it if the caller cancels.
+func sendNotification(ctx context.Context, client notificationClient, sequenceNumber sgp22.SequenceNumber) error {
+	notifications, err := client.RetrieveNotificationList(ctx, sequenceNumber)
 	if err != nil {
 		return fmt.Errorf("retrieve notification %d: %w", sequenceNumber, err)
 	}
-	if len(notifications) == 0 {
-		return fmt.Errorf("notification %d is missing", sequenceNumber)
+	if len(notifications) != 1 {
+		return fmt.Errorf("expected one notification for sequence %d, got %d", sequenceNumber, len(notifications))
 	}
-	if err := client.HandleNotification(notifications[0]); err != nil {
+	pending := notifications[0]
+	if pending == nil || pending.Notification == nil || pending.Notification.SequenceNumber != sequenceNumber {
+		return fmt.Errorf("notification metadata does not match sequence %d", sequenceNumber)
+	}
+	if err := client.HandleNotification(ctx, pending); err != nil {
 		return fmt.Errorf("handle notification %d: %w", sequenceNumber, err)
 	}
-	return client.RemoveNotificationFromList(sequenceNumber)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := client.RemoveNotificationFromList(cleanup, sequenceNumber); err != nil {
+		return fmt.Errorf("remove delivered notification %d: %w", sequenceNumber, err)
+	}
+	return nil
 }

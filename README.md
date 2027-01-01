@@ -38,6 +38,8 @@ go run . \
 
 The directory must contain `entitlement.json`. Add `-source-psim` for a physical source SIM. Use `-auto-retry-511=0` to disable automatic HTTP 511 retries, or `-h` to see all options.
 
+With `-use-smds-delayed-download`, the CLI follows the selected SM-DS event through any additional discovery servers. It prompts when a server offers multiple events.
+
 For carrier portals, provide a browser or WebView using the [JavaScript bridge](examples/odsa_service_flow.js).
 
 ## Carrier configuration

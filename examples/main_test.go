@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"io"
@@ -330,29 +331,106 @@ func TestTS43ActivationCode(t *testing.T) {
 	}
 }
 
-func TestNotificationRetryError(t *testing.T) {
+func TestRetryDownloadNotifications(t *testing.T) {
 	first := errors.New("delivery unavailable")
+	repeated := errors.New("delivery unavailable")
+	install := errors.New("installation rejected")
+	rpm := errors.New("RPM failed")
+	cleanup := errors.New("cleanup failed")
 	for _, tt := range []struct {
-		name    string
-		install error
-		retry   error
+		name       string
+		failure    *lpa.OperationError
+		retry      error
+		wantSends  int
+		wantCauses []error
 	}{
-		{"repeated delivery failure", nil, errors.New("delivery unavailable")},
-		{"installation and new delivery failure", errors.New("installation rejected"), errors.New("connection closed")},
+		{
+			name:      "delivery succeeds",
+			failure:   &lpa.OperationError{Notification: first},
+			wantSends: 1,
+		},
+		{
+			name:       "uncertain installation",
+			failure:    &lpa.OperationError{Execution: lpa.ErrStateUncertain},
+			wantCauses: []error{lpa.ErrStateUncertain},
+		},
+		{
+			name:       "independent failures survive delivery",
+			failure:    &lpa.OperationError{Execution: install, Notification: first, FollowupRPM: rpm, RecoveryCleanup: cleanup},
+			wantSends:  1,
+			wantCauses: []error{install, rpm, lpa.ErrFollowupRPM, cleanup, lpa.ErrRecoveryCleanup},
+		},
+		{
+			name:       "repeated delivery failure",
+			failure:    &lpa.OperationError{Notification: first},
+			retry:      repeated,
+			wantSends:  1,
+			wantCauses: []error{lpa.ErrNotificationPending, first, repeated},
+		},
+		{
+			name:       "retry canceled after installation failure",
+			failure:    &lpa.OperationError{Execution: install, Notification: first},
+			retry:      context.Canceled,
+			wantSends:  1,
+			wantCauses: []error{install, lpa.ErrNotificationPending, first, context.Canceled},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			download := errors.Join(tt.install, lpa.ErrNotificationPending, first)
-			err := &notificationRetryError{install: tt.install, download: download, retry: tt.retry}
-			want := errors.Join(tt.install, lpa.ErrNotificationPending, tt.retry).Error()
-			if got := err.Error(); got != want {
-				t.Errorf("Error() = %q, want %q", got, want)
+			ctx := t.Context()
+			var sends int
+			err := retryDownloadNotifications(ctx, tt.failure, func(got context.Context) error {
+				if got != ctx {
+					t.Error("notification retry lost the caller's context")
+				}
+				sends++
+				return tt.retry
+			})
+			if sends != tt.wantSends || (err == nil) != (len(tt.wantCauses) == 0) {
+				t.Fatalf("sends = %d, err = %v", sends, err)
 			}
-			for _, cause := range []error{tt.install, first, tt.retry, lpa.ErrNotificationPending} {
-				if cause != nil && !errors.Is(err, cause) {
-					t.Errorf("retry error lost cause %v", cause)
+			for _, cause := range tt.wantCauses {
+				if !errors.Is(err, cause) {
+					t.Errorf("error %v lost cause %v", err, cause)
+				}
+			}
+			if tt.retry == nil && (errors.Is(err, first) || errors.Is(err, lpa.ErrNotificationPending)) {
+				t.Errorf("resolved notification error still present: %v", err)
+			}
+			if tt.retry != nil {
+				latest, ok := errors.AsType[*lpa.OperationError](err)
+				if !ok || latest.Notification != tt.retry || !errors.Is(err, tt.failure) || tt.failure.Notification != first {
+					t.Errorf("retry lost the latest or original operation error: %v", err)
+				}
+				message := err.Error()
+				if strings.Count(message, tt.retry.Error()) != 1 || (tt.retry.Error() != first.Error() && strings.Contains(message, first.Error())) {
+					t.Errorf("expected only the latest delivery failure in %q", message)
 				}
 			}
 		})
+	}
+	t.Run("preserve errors joined outside the LPA", func(t *testing.T) {
+		original := errors.Join(&lpa.OperationError{Notification: first}, context.Canceled)
+		err := retryDownloadNotifications(t.Context(), original, func(context.Context) error {
+			t.Fatal("retried a composite failure")
+			return nil
+		})
+		if err != original {
+			t.Fatalf("error = %v, want original composite failure", err)
+		}
+	})
+}
+
+func TestDownloadConfirmation(t *testing.T) {
+	var output bytes.Buffer
+	opts := downloadOptions(bufio.NewReader(strings.NewReader("")), &output, lpa.DeviceInfo{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	profile := &sgp22.ProfileInfo{ProfileName: "test profile"}
+	if err := opts.Confirm(ctx, profile, false); !errors.Is(err, context.Canceled) || output.Len() != 0 {
+		t.Fatalf("canceled confirmation: output = %q, error = %v", output.String(), err)
+	}
+	if err := opts.Confirm(t.Context(), profile, false); !errors.Is(err, io.EOF) || !errors.Is(err, lpa.ErrPostponed) {
+		t.Fatalf("closed input: error = %v", err)
 	}
 }
 
@@ -445,6 +523,17 @@ func TestDeleteSourceProfile(t *testing.T) {
 			},
 		},
 		{
+			name:  "first delete notification has sequence zero",
+			input: "yes\n",
+			event: ts43.SourceProfileDeletionEvent{ICCID: sourceICCID.String()},
+			lists: [][]*sgp22.NotificationMetadata{
+				{},
+				{{SequenceNumber: 0, ProfileManagementOperation: sgp22.NotificationEventDelete, ICCID: sourceICCID}},
+			},
+			wantDeleted: []string{sourceICCID.String()},
+			wantHandled: []sgp22.SequenceNumber{0},
+		},
+		{
 			name:        "declined",
 			input:       "\n",
 			event:       ts43.SourceProfileDeletionEvent{ICCID: sourceICCID.String()},
@@ -499,9 +588,9 @@ func TestDeleteSourceProfile(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := &fakeProfileDeletionClient{
-				lists:     tt.lists,
-				deleteErr: tt.deleteErr,
-				handleErr: tt.handleErr,
+				lists:                  tt.lists,
+				deleteErr:              tt.deleteErr,
+				fakeNotificationClient: fakeNotificationClient{handleErr: tt.handleErr},
 			}
 			reader := bufio.NewReader(bytes.NewBufferString(tt.input))
 			var out bytes.Buffer
@@ -586,26 +675,22 @@ func TestHTTPSURL(t *testing.T) {
 }
 
 type fakeProfileDeletionClient struct {
+	fakeNotificationClient
 	lists       [][]*sgp22.NotificationMetadata
 	listFilters [][]sgp22.NotificationEvent
 	deleteErr   error
-	handleErr   error
 	deleted     []string
-	handled     []sgp22.SequenceNumber
 }
 
-func (f *fakeProfileDeletionClient) ProfileDetails(iccid sgp22.ICCID) (*sgp22.ProfileInfo, error) {
+func (f *fakeProfileDeletionClient) ProfileDetails(_ context.Context, iccid sgp22.ICCID) (*sgp22.ProfileInfo, error) {
 	return &sgp22.ProfileInfo{ICCID: iccid, ProfileState: sgp22.ProfileDisabled}, nil
 }
-func (f *fakeProfileDeletionClient) RemoveNotificationFromList(sgp22.SequenceNumber) error {
-	return nil
-}
 
-func (f *fakeProfileDeletionClient) DisableProfile(any, bool) error {
+func (f *fakeProfileDeletionClient) DisableProfile(context.Context, any, bool) error {
 	return errors.New("unexpected disable of disabled profile")
 }
 
-func (f *fakeProfileDeletionClient) DeleteProfile(identifier any) error {
+func (f *fakeProfileDeletionClient) DeleteProfile(_ context.Context, identifier any) error {
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
@@ -617,7 +702,7 @@ func (f *fakeProfileDeletionClient) DeleteProfile(identifier any) error {
 	return nil
 }
 
-func (f *fakeProfileDeletionClient) ListNotification(filters ...sgp22.NotificationEvent) ([]*sgp22.NotificationMetadata, error) {
+func (f *fakeProfileDeletionClient) ListNotification(_ context.Context, filters ...sgp22.NotificationEvent) ([]*sgp22.NotificationMetadata, error) {
 	f.listFilters = append(f.listFilters, slices.Clone(filters))
 	if len(f.lists) == 0 {
 		return nil, nil
@@ -627,22 +712,77 @@ func (f *fakeProfileDeletionClient) ListNotification(filters ...sgp22.Notificati
 	return notifications, nil
 }
 
-func (f *fakeProfileDeletionClient) RetrieveNotificationList(searchCriteria any) ([]*sgp22.PendingNotification, error) {
+type fakeNotificationClient struct {
+	pending     []*sgp22.PendingNotification
+	handleErr   error
+	afterHandle func()
+	handled     []sgp22.SequenceNumber
+	removed     []sgp22.SequenceNumber
+}
+
+func (f *fakeNotificationClient) RetrieveNotificationList(ctx context.Context, searchCriteria any) ([]*sgp22.PendingNotification, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sequenceNumber, ok := searchCriteria.(sgp22.SequenceNumber)
 	if !ok {
 		return nil, errors.New("search criteria is not sequence number")
+	}
+	if f.pending != nil {
+		return f.pending, nil
 	}
 	return []*sgp22.PendingNotification{
 		{Notification: &sgp22.NotificationMetadata{SequenceNumber: sequenceNumber}},
 	}, nil
 }
 
-func (f *fakeProfileDeletionClient) HandleNotification(pendingNotification *sgp22.PendingNotification) error {
+func (f *fakeNotificationClient) HandleNotification(ctx context.Context, pendingNotification *sgp22.PendingNotification) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if f.handleErr != nil {
 		return f.handleErr
 	}
 	f.handled = append(f.handled, pendingNotification.Notification.SequenceNumber)
+	if f.afterHandle != nil {
+		f.afterHandle()
+	}
 	return nil
+}
+
+func (f *fakeNotificationClient) RemoveNotificationFromList(ctx context.Context, sequence sgp22.SequenceNumber) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.removed = append(f.removed, sequence)
+	return nil
+}
+
+func TestSendNotification(t *testing.T) {
+	t.Run("canceled after delivery", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client := &fakeNotificationClient{afterHandle: cancel}
+		err := sendNotification(ctx, client, 3)
+		want := []sgp22.SequenceNumber{3}
+		if err != nil || !slices.Equal(client.handled, want) || !slices.Equal(client.removed, want) {
+			t.Fatalf("handled = %v, removed = %v, error = %v", client.handled, client.removed, err)
+		}
+	})
+	t.Run("different sequence returned", func(t *testing.T) {
+		client := &fakeNotificationClient{pending: []*sgp22.PendingNotification{{Notification: &sgp22.NotificationMetadata{SequenceNumber: 4}}}}
+		err := sendNotification(t.Context(), client, 3)
+		if err == nil || len(client.handled) != 0 || len(client.removed) != 0 {
+			t.Fatalf("handled = %v, removed = %v, error = %v", client.handled, client.removed, err)
+		}
+	})
+	t.Run("delivery failed", func(t *testing.T) {
+		client := &fakeNotificationClient{handleErr: errors.New("delivery failed")}
+		err := sendNotification(t.Context(), client, 3)
+		if !errors.Is(err, client.handleErr) || len(client.removed) != 0 {
+			t.Fatalf("removed = %v, error = %v", client.removed, err)
+		}
+	})
 }
 
 func mustTestICCID(t *testing.T, value string) sgp22.ICCID {
@@ -656,15 +796,26 @@ func mustTestICCID(t *testing.T, value string) sgp22.ICCID {
 
 func TestInstalledICCIDUsesInstallationReceipt(t *testing.T) {
 	installed := mustTestICCID(t, "8900000000000000000")
-	cfg := ts43.DownloadConfig{ProfileICCID: "8910000000000000000"}
+	const fallback = "8910000000000000000"
 	receipt := &sgp22.LoadBoundProfilePackageResponse{Notification: &sgp22.NotificationMetadata{ICCID: installed}}
-	got, err := installedICCID(nil, io.Discard, cfg, receipt)
-	if err != nil || got != installed.String() {
+	result := &lpa.ProfileResult{Installed: true, Installation: receipt}
+	got, err := installedICCID(nil, io.Discard, fallback, result)
+	if err != nil || !slices.Equal(got, installed) {
 		t.Fatalf("installed ICCID = %q, want %q, err = %v", got, installed, err)
 	}
-	got, err = installedICCID(nil, io.Discard, cfg, nil)
-	if err != nil || got != cfg.ProfileICCID {
-		t.Fatalf("fallback ICCID = %q, want %q, err = %v", got, cfg.ProfileICCID, err)
+	result.Installation = &sgp22.LoadBoundProfilePackageResponse{}
+	got, err = installedICCID(nil, io.Discard, fallback, result)
+	if err != nil || got.String() != fallback {
+		t.Fatalf("fallback ICCID = %q, want %q, err = %v", got, fallback, err)
+	}
+	got, err = installedICCID(bufio.NewReader(strings.NewReader(fallback+"\n")), io.Discard, "", result)
+	if err != nil || got.String() != fallback {
+		t.Fatalf("prompted ICCID = %q, want %q, err = %v", got, fallback, err)
+	}
+	for _, unconfirmed := range []*lpa.ProfileResult{nil, {Installation: receipt}, {Installed: true}} {
+		if got, err := installedICCID(nil, io.Discard, fallback, unconfirmed); err == nil || got != nil {
+			t.Errorf("unconfirmed installation produced ICCID %q, err = %v", got, err)
+		}
 	}
 }
 

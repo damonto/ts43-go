@@ -2,7 +2,7 @@ module github.com/damonto/ts43-go/examples
 
 go 1.26.3
 
-require github.com/damonto/euicc-go v1.2.1-0.20261231061929-b2fd8516fae1
+require github.com/damonto/euicc-go v1.2.1-0.20270101133341-2e899a7d1742
 
 replace github.com/damonto/ts43-go => ..
 
