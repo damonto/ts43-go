@@ -1,4 +1,4 @@
-github.com/damonto/wwan-go v0.2.0 h1:mJ1AA6ObXCIQ3Dnns7ALq60FMpii+9dM+etByjRio/4=
-github.com/damonto/wwan-go v0.2.0/go.mod h1:SSCcR5taICO7ce3Uqz2VyZDx66UTchy0YO8NQZiNeiE=
+github.com/damonto/wwan-go v0.2.1-0.20270101162840-19a87a8e900e h1:mROU6rDLc9UmOeTslWDH3xFt0NBPvutZMmrEaGhe9dU=
+github.com/damonto/wwan-go v0.2.1-0.20270101162840-19a87a8e900e/go.mod h1:SSCcR5taICO7ce3Uqz2VyZDx66UTchy0YO8NQZiNeiE=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
 golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

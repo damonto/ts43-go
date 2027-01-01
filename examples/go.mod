@@ -2,13 +2,13 @@ module github.com/damonto/ts43-go/examples
 
 go 1.26.3
 
-require github.com/damonto/euicc-go v1.2.1-0.20270101133341-2e899a7d1742
+require github.com/damonto/euicc-go v1.2.1-0.20270101164250-2a9a301a72dc
 
 replace github.com/damonto/ts43-go => ..
 
 require (
 	github.com/damonto/ts43-go v0.0.0
-	github.com/damonto/wwan-go v0.2.0
+	github.com/damonto/wwan-go v0.2.1-0.20270101162840-19a87a8e900e
 )
 
 require (
