@@ -17,6 +17,7 @@ type ServiceEntitlementRequest struct {
 	RequestVersion      string
 	AuthenticationToken string
 	TemporaryToken      string
+	NotificationToken   string
 	App                 string
 	TerminalID          string
 	TerminalVendor      string
@@ -33,6 +34,8 @@ type ServiceEntitlementRequest struct {
 }
 
 var errAppRequired = errors.New("app is required")
+
+const notificationActionEnableFCM = "2"
 
 type ODSAOperation struct {
 	Operation                      Operation
@@ -63,7 +66,14 @@ type ODSAOperation struct {
 	MessageButtonSet               bool
 }
 
-func buildHTTPRequest(ctx context.Context, entitlement Entitlement, identity Identity, req ServiceEntitlementRequest, op ODSAOperation, clientTS43, realm string, additionalApps ...string) (*http.Request, error) {
+type requestProfile uint8
+
+const (
+	carrierRequest requestProfile = iota
+	wfcActivationGET
+)
+
+func (profile requestProfile) buildHTTPRequest(ctx context.Context, entitlement Entitlement, identity Identity, req ServiceEntitlementRequest, op ODSAOperation, clientTS43, realm string, additionalApps ...string) (*http.Request, error) {
 	if req.App == "" {
 		return nil, errAppRequired
 	}
@@ -71,7 +81,19 @@ func buildHTTPRequest(ctx context.Context, entitlement Entitlement, identity Ide
 	if err := addAuthIdentity(params, identity, req, realm); err != nil {
 		return nil, err
 	}
-	addCommon(params, req)
+	if req.NotificationToken != "" {
+		params.Set("notif_action", notificationActionEnableFCM)
+		params.Set("notif_token", req.NotificationToken)
+	}
+	if profile == wfcActivationGET {
+		setFields(params,
+			formField{"terminal_id", req.TerminalID}, formField{"terminal_vendor", "vendorX"},
+			formField{"terminal_model", "modelY"}, formField{"terminal_sw_version", "versionZ"},
+			formField{"app", AppVoWiFi}, formField{"vers", "0"}, formField{"entitlement_version", defaultWFCEntitlementVersion},
+		)
+	} else {
+		addCommon(params, identity, req, entitlement.UsePost)
+	}
 	params["app"] = append(params["app"], additionalApps...)
 	if op.Operation != "" {
 		addOperation(params, op)
@@ -80,9 +102,8 @@ func buildHTTPRequest(ctx context.Context, entitlement Entitlement, identity Ide
 	if err != nil {
 		return nil, fmt.Errorf("parse entitlement server: %w", err)
 	}
-	accept := requestAccept(req)
 	var httpReq *http.Request
-	if entitlement.UsePost {
+	if entitlement.UsePost && profile != wfcActivationGET {
 		data, err := json.Marshal(jsonBodyFields(params))
 		if err != nil {
 			return nil, fmt.Errorf("marshal TS.43 request: %w", err)
@@ -108,8 +129,10 @@ func buildHTTPRequest(ctx context.Context, entitlement Entitlement, identity Ide
 	if req.ClientTS43 != "" {
 		clientTS43 = req.ClientTS43
 	}
-	httpReq.Header.Set("Accept", accept)
-	httpReq.Header.Set("User-Agent", userAgent(req, clientTS43))
+	httpReq.Header.Set("Accept", profile.requestAccept(req))
+	if profile != wfcActivationGET {
+		httpReq.Header.Set("User-Agent", userAgent(req, clientTS43))
+	}
 	for _, cookie := range req.Cookies {
 		if cookie != "" {
 			httpReq.Header.Add("Cookie", cookie)
@@ -118,9 +141,12 @@ func buildHTTPRequest(ctx context.Context, entitlement Entitlement, identity Ide
 	return httpReq, nil
 }
 
-func requestAccept(req ServiceEntitlementRequest) string {
+func (profile requestProfile) requestAccept(req ServiceEntitlementRequest) string {
 	accept := responseAccept(req)
-	if initialEAPRequest(req) {
+	if req.authMode() == authEAP {
+		if profile == wfcActivationGET {
+			return EAPRelayContentType
+		}
 		return eapRelayAccept(accept)
 	}
 	return accept
@@ -136,8 +162,26 @@ func responseAccept(req ServiceEntitlementRequest) string {
 	return DefaultResponseAccept
 }
 
-func initialEAPRequest(req ServiceEntitlementRequest) bool {
-	return req.AuthenticationToken == "" && req.TemporaryToken == "" && !req.OmitEAPID
+type requestAuthMode string
+
+const (
+	authEAP       requestAuthMode = "eap_aka"
+	authCached    requestAuthMode = "token"
+	authTemporary requestAuthMode = "temporary_token"
+	authOmitted   requestAuthMode = "omitted"
+)
+
+func (req ServiceEntitlementRequest) authMode() requestAuthMode {
+	switch {
+	case req.AuthenticationToken != "":
+		return authCached
+	case req.TemporaryToken != "":
+		return authTemporary
+	case req.OmitEAPID:
+		return authOmitted
+	default:
+		return authEAP
+	}
 }
 
 func eapRelayAccept(accept string) string {
@@ -160,18 +204,15 @@ func acceptHasMediaType(accept, mediaType string) bool {
 	return false
 }
 
-func jsonBodyFields(params url.Values) map[string]any {
-	body := make(map[string]any, len(params))
+func jsonBodyFields(params url.Values) map[string]string {
+	body := make(map[string]string, len(params))
 	for key, values := range params {
 		if key == "app" && len(values) > 1 {
-			body[key] = values
+			body[key] = "[" + strings.Join(values, ",") + "]"
 			continue
 		}
-		if key == "target_terminal_imeis" {
-			// Repeated JSON object keys keep the last value.
-			for _, value := range values {
-				body[key] = value
-			}
+		if key == "target_terminal_imeis" && len(values) > 0 {
+			body[key] = values[len(values)-1]
 			continue
 		}
 		body[key] = strings.Join(values, ",")
@@ -180,18 +221,17 @@ func jsonBodyFields(params url.Values) map[string]any {
 }
 
 func addAuthIdentity(params url.Values, identity Identity, req ServiceEntitlementRequest, realm string) error {
-	if req.AuthenticationToken != "" {
+	switch req.authMode() {
+	case authCached:
 		setFields(params,
 			formField{"IMSI", identity.IMSI},
 			formField{"token", req.AuthenticationToken},
 		)
 		return nil
-	}
-	if req.TemporaryToken != "" {
+	case authTemporary:
 		setFields(params, formField{"temporary_token", req.TemporaryToken})
 		return nil
-	}
-	if req.OmitEAPID {
+	case authOmitted:
 		return nil
 	}
 	eapID, err := IMSIEAPIdentity(mccMNC(identity), identity.IMSI, realm)
@@ -202,23 +242,31 @@ func addAuthIdentity(params url.Values, identity Identity, req ServiceEntitlemen
 	return nil
 }
 
-func addCommon(params url.Values, req ServiceEntitlementRequest) {
+func addCommon(params url.Values, identity Identity, req ServiceEntitlementRequest, post bool) {
 	version := req.RequestVersion
 	if version == "" {
 		version = "0"
 	}
-	vendor := truncate(req.TerminalVendor, 4)
-	model := truncate(req.TerminalModel, 10)
-	software := truncate(req.TerminalSoftware, 20)
 	setFields(params,
 		formField{"terminal_id", req.TerminalID},
 		formField{"app", req.App},
-		formField{"terminal_vendor", vendor},
-		formField{"terminal_model", model},
-		formField{"terminal_sw_version", software},
 		formField{"vers", version},
 		formField{"entitlement_version", req.EntitlementVersion},
 	)
+	setDeviceFields := setFields
+	if post {
+		setDeviceFields = setOptional
+	}
+	setDeviceFields(params,
+		formField{"terminal_vendor", truncate(req.TerminalVendor, 4)},
+		formField{"terminal_model", truncate(req.TerminalModel, 10)},
+		formField{"terminal_sw_version", truncate(req.TerminalSoftware, 20)},
+	)
+	if req.GID1 == "" && versionAtLeast(req.EntitlementVersion, 12) {
+		if !post || identity.GID1 != "" {
+			params.Set("GID1", identity.GID1)
+		}
+	}
 	setOptional(params,
 		formField{"GID1", req.GID1},
 		formField{"app_version", req.AppVersion},

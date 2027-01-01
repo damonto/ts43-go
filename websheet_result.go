@@ -179,7 +179,7 @@ func websheetResultFromName(name string, args []string, query url.Values) (Websh
 	case "finishflow", "done":
 		return WebsheetResult{
 			Event:      WebsheetEventFinishFlow,
-			NextAction: operationFromCallbackText(argOrQuery(args, query, 0, "next_action", "nextAction")),
+			NextAction: WebsheetNextAction(argOrQuery(args, query, 0, "next_action", "nextAction")),
 		}, nil
 	case "dismissflow", "dismiss":
 		return WebsheetResult{Event: WebsheetEventDismissFlow}, nil
@@ -213,7 +213,8 @@ func callbackNameFromQuery(query url.Values) string {
 	}
 }
 
-func operationFromCallbackText(s string) Operation {
+// WebsheetNextAction resolves portal aliases and preserves unrecognized operation names.
+func WebsheetNextAction(s string) Operation {
 	switch normalizeCallbackName(s) {
 	case "":
 		return ""

@@ -2,6 +2,7 @@ package ts43
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -31,17 +32,26 @@ func TestPostInstallationRequestFields(t *testing.T) {
 				transfers, updates, queries := 0, 0, 0
 				client := newClient(Config{
 					Entitlement: Entitlement{
-						Server:                  "https://carrier.example",
-						TransferType:            tt.transferType,
-						UsePost:                 post,
-						AppName:                 "transfer-app",
-						SetTargetTerminalFields: tt.extraTarget,
+						Server:                            "https://carrier.example",
+						TransferType:                      tt.transferType,
+						UsePost:                           post,
+						AppName:                           "transfer-app",
+						EnableDelayedESIMPushNotification: true,
+						SetTargetTerminalFields:           tt.extraTarget,
 					},
+					TransferNotificationToken: "target-fcm",
 					HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
 						fields := alignmentRequestFields(t, req)
 						initial := fields.Get("operation_type") == "3"
 						if fields.Get("operation") == OperationAcquireConf.String() && updates == 0 {
 							initial = true
+						}
+						if initial {
+							if fields.Get("notif_token") != "target-fcm" || fields.Get("notif_action") != "2" {
+								t.Error("download request lost its FCM token or action")
+							}
+						} else if fields.Has("notif_token") || fields.Has("notif_action") {
+							t.Error("activation sent download notification fields")
 						}
 						wantApp := "transfer-app"
 						if !initial {
@@ -77,7 +87,7 @@ func TestPostInstallationRequestFields(t *testing.T) {
 						case OperationAcquireConf:
 							queries++
 							if updates == 0 {
-								return response(200, `{"ap2009":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":3,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+								return response(200, `{"ap2009":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":3,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 							}
 							if queries == 2 {
 								return response(200, `{"ap2009":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":0}}}`), nil
@@ -109,17 +119,20 @@ func TestPostInstallationRequestFields(t *testing.T) {
 func TestCheckEligibilityTargetTerminalID(t *testing.T) {
 	for _, post := range []bool{false, true} {
 		for _, tt := range []struct {
-			name    string
-			version string
-			setID   bool
-			imeis   []string
-			wantID  string
+			name         string
+			version      string
+			setID        bool
+			disableMulti bool
+			imeis        []string
+			wantID       string
 		}{
 			{name: "carrier omits target", version: "13.0", imeis: []string{"222222222222222", "333333333333333"}},
 			{name: "carrier requests target", version: "13.0", setID: true, imeis: []string{"222222222222222", "333333333333333"}, wantID: "222222222222222"},
 			{name: "version enables all targets", version: "14.0", imeis: []string{"222222222222222", "333333333333333"}, wantID: "222222222222222,333333333333333"},
 			{name: "version with whitespace", version: " 14.1 ", imeis: []string{"333333333333333"}, wantID: "333333333333333"},
 			{name: "missing list uses primary", version: "14.0", wantID: "222222222222222"},
+			{name: "multi IMEI off", version: "14.0", disableMulti: true, imeis: []string{"333333333333333"}},
+			{name: "carrier requests primary with multi IMEI off", version: "14.0", disableMulti: true, setID: true, imeis: []string{"333333333333333"}, wantID: "222222222222222"},
 			{name: "malformed version uses carrier flag", version: "invalid", setID: true, imeis: []string{"333333333333333"}, wantID: "222222222222222"},
 			{name: "malformed version without flag", version: "invalid", imeis: []string{"333333333333333"}},
 		} {
@@ -129,7 +142,7 @@ func TestCheckEligibilityTargetTerminalID(t *testing.T) {
 				offer.TargetDevice.Model = "Pixel"
 				calls := 0
 				client := newClient(Config{
-					Entitlement: Entitlement{Server: "https://carrier.example", UsePost: post, Version: tt.version, SetCheckEligibilityTargetTerminalID: tt.setID},
+					Entitlement: Entitlement{Server: "https://carrier.example", UsePost: post, Version: tt.version, SetCheckEligibilityTargetTerminalID: tt.setID, DisableMultiIMEISharing: tt.disableMulti},
 					HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
 						calls++
 						fields := alignmentRequestFields(t, req)
@@ -242,7 +255,7 @@ func TestTransferTargetTerminalIDs(t *testing.T) {
 							t.Error("transfer lost authentication token")
 						}
 						if op == OperationManage {
-							return response(200, `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":3}}`), nil
+							return response(200, directDownloadResponse), nil
 						}
 						return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1}}}`), nil
 					}),
@@ -316,6 +329,9 @@ func TestGoogleOldTerminalFieldsByPhase(t *testing.T) {
 								t.Errorf("old_terminal_entitlement_protocol=%q, want 1", got)
 							}
 							calls++
+							if wantOperation == OperationTypeTransferSubscription {
+								return response(http.StatusOK, directDownloadResponse), nil
+							}
 							return response(http.StatusOK, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="AppID" value="ap2009"/><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
 						}),
 					})
@@ -347,7 +363,8 @@ func TestManageSubscriptionAcceptsActionableResults(t *testing.T) {
 		activationCode     string
 		wantErr            bool
 	}{
-		{name: "done", subscriptionResult: "3"},
+		{name: "update result during initial transfer", subscriptionResult: "3", wantErr: true},
+		{name: "mandatory redownload result during initial transfer", subscriptionResult: "7", wantErr: true},
 		{name: "download profile", subscriptionResult: "2", activationCode: "LPA:1$smdp.example$MATCH"},
 		{name: "websheet", subscriptionResult: "1", websheetURL: "https://example.test/websheet"},
 		{name: "delete profile in use", subscriptionResult: "6"},
@@ -369,7 +386,7 @@ func TestManageSubscriptionAcceptsActionableResults(t *testing.T) {
 						body += `<characteristic type="MSG"><parm name="Message" value="` + tt.message + `"/></characteristic>`
 					}
 					if tt.activationCode != "" {
-						body += `<characteristic type="DownloadInfo"><parm name="ProfileActivationCode" value="` + tt.activationCode + `"/></characteristic>`
+						body += `<characteristic type="DownloadInfo"><parm name="ProfileActivationCode" value="` + base64.StdEncoding.EncodeToString([]byte(tt.activationCode)) + `"/></characteristic>`
 					}
 					body += `</characteristic></wap-provisioningdoc>`
 					return response(200, body), nil
@@ -430,7 +447,7 @@ func TestManageSubscriptionOldTerminalIDGating(t *testing.T) {
 					if got := query.Get("old_terminal_entitlement_protocol"); got != tt.wantProto {
 						t.Errorf("old_terminal_entitlement_protocol = %q, want %q", got, tt.wantProto)
 					}
-					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+					return response(200, directDownloadResponse), nil
 				}),
 				Entitlement: tt.entitlement,
 				Logger:      slog.Default(),
@@ -497,7 +514,7 @@ func TestAcquireConfigurationSourceCredentialShape(t *testing.T) {
 					if got := query.Get("old_terminal_iccid"); got != "" {
 						t.Errorf("old_terminal_iccid = %q, want empty", got)
 					}
-					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/></characteristic></characteristic></wap-provisioningdoc>`), nil
+					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/></characteristic></characteristic></wap-provisioningdoc>`), nil
 				}),
 				Entitlement: Entitlement{
 					Server:       "https://example.test/ts43",
@@ -697,7 +714,7 @@ func TestManageSubscriptionTargetIdentityGating(t *testing.T) {
 					if got := query.Get("old_terminal_iccid"); got != wantOldICCID {
 						t.Errorf("old_terminal_iccid = %q, want %q", got, wantOldICCID)
 					}
-					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+					return response(200, directDownloadResponse), nil
 				}),
 				Entitlement: tt.entitlement,
 				Logger:      slog.Default(),
@@ -849,9 +866,9 @@ func TestTransferRequestsSendTargetAndConfiguredFields(t *testing.T) {
 				t.Fatalf("unexpected operation %q", query.Get("operation"))
 			}
 			if Operation(query.Get("operation")) == OperationManage {
-				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="4"/></characteristic></wap-provisioningdoc>`), nil
 			}
-			return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
+			return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/><parm name="ProfileIccid" value="8900000000000000000"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
 		}),
 		Entitlement: Entitlement{
 			Server:      "https://example.test/ts43",

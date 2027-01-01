@@ -15,13 +15,38 @@ import (
 	"github.com/damonto/ts43-go"
 )
 
-func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client *ts43.Client, lpaClient *lpa.Client, sourceLPA func() (*lpa.Client, error)) error {
-	result, err := client.Transfer(ctx)
-	if err != nil {
-		return err
+type transferReaders struct {
+	sourceLPA func() (*lpa.Client, error)
+	targetLPA *lpa.Client
+	targetSIM *readerChannel
+}
+
+func (readers transferReaders) retry(ctx context.Context, client *ts43.Client, result *ts43.Result, previous error) (*ts43.Result, error) {
+	if result.State == ts43.StatePendingActivation && errors.Is(previous, ts43.ErrSIMChanged) && readers.targetSIM != nil {
+		if err := readers.targetSIM.disconnect(); err != nil {
+			return result, errors.Join(previous, fmt.Errorf("release previous target SIM: %w", err))
+		}
 	}
+	return client.Continue(ctx, result, ts43.ContinueRequest{})
+}
+
+func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client *ts43.Client, readers transferReaders) error {
+	result, transferErr := client.Transfer(ctx)
 	for {
-		var transferErr error
+		if transferErr != nil {
+			var denied *ts43.CarrierDeniedError
+			if ctx.Err() != nil || result == nil || errors.Is(transferErr, ts43.ErrWebsheetDismissed) || errors.As(transferErr, &denied) ||
+				(result.State != ts43.StatePendingConfiguration && result.State != ts43.StatePendingActivation) {
+				return transferErr
+			}
+			fmt.Fprintln(w, transferErr)
+			answer, err := prompt(reader, w, "Retry the pending carrier operation? [y/N] ")
+			if err != nil || !(strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")) {
+				return transferErr
+			}
+			result, transferErr = readers.retry(ctx, client, result, transferErr)
+			continue
+		}
 		switch event := result.Event.(type) {
 		case ts43.UserInputEvent:
 			answer, err := ts43UserInput(reader, w, event)
@@ -36,10 +61,10 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 			}
 			result, transferErr = client.Continue(ctx, result, ts43.ContinueRequest{Websheet: callback})
 		case ts43.SourceProfileDeletionEvent:
-			if sourceLPA == nil {
+			if readers.sourceLPA == nil {
 				return errors.New("source LPA client factory is required")
 			}
-			sourceClient, err := sourceLPA()
+			sourceClient, err := readers.sourceLPA()
 			if err != nil {
 				return err
 			}
@@ -48,13 +73,13 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 			}
 			result, transferErr = client.Continue(ctx, result, ts43.ContinueRequest{SourceProfileDeleted: true})
 		case ts43.DownloadReadyEvent:
-			iccid, err := downloadTS43Profile(ctx, reader, w, lpaClient, event.Config)
+			iccid, err := downloadTS43Profile(ctx, reader, w, readers.targetLPA, event.Config)
 			if err != nil {
 				return err
 			}
 			result, transferErr = client.CompleteActivation(ctx, result, ts43.ActivationResult{ICCID: iccid})
 		case ts43.SMDSDiscoveryEvent:
-			iccid, err := downloadTS43DiscoveredProfile(ctx, reader, w, lpaClient, event)
+			iccid, err := downloadTS43DiscoveredProfile(ctx, reader, w, readers.targetLPA, event)
 			if err != nil {
 				return err
 			}
@@ -79,9 +104,6 @@ func runTransfer(ctx context.Context, reader *bufio.Reader, w io.Writer, client 
 			return nil
 		default:
 			return fmt.Errorf("unexpected TS.43 event %T", result.Event)
-		}
-		if transferErr != nil {
-			return transferErr
 		}
 	}
 }

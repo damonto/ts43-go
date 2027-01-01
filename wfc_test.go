@@ -2,7 +2,6 @@ package ts43
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,43 +37,41 @@ func TestWFCProvisioningRequests(t *testing.T) {
 				if req.Method != method {
 					t.Fatalf("method = %s, want %s", req.Method, method)
 				}
-				query := req.URL.Query()
-				apps, version, token := query["app"], query.Get("vers"), query.Get("token")
+				fields := alignmentRequestFields(t, req)
+				apps := wantApps
 				if method == http.MethodPost {
-					var body struct {
-						Apps    []string `json:"app"`
-						Version string   `json:"vers"`
-						Token   string   `json:"token"`
-					}
-					if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-						t.Fatal(err)
-					}
-					apps, version, token = body.Apps, body.Version, body.Token
+					apps = []string{"[" + strings.Join(wantApps, ",") + "]"}
 				}
-				if !slices.Equal(apps, wantApps) || version != wantVersions[calls] {
-					t.Errorf("request %d apps = %v, vers = %s, want %v, %s", calls, apps, version, wantApps, wantVersions[calls])
+				if !slices.Equal(fields["app"], apps) {
+					t.Errorf("app = %v, want %v", fields["app"], apps)
+				}
+				if fields.Get("notif_token") != "subscription-fcm" || fields.Get("notif_action") != "2" {
+					t.Fatal("IMS request lost its notification fields")
+				}
+				if version := fields.Get("vers"); version != wantVersions[calls] {
+					t.Errorf("request %d vers = %s, want %s", calls, version, wantVersions[calls])
 				}
 				calls++
 				switch calls {
 				case 1:
 					return response(http.StatusOK, `{"VERS":{"version":7,"validity":60},"TOKEN":{"token":"test-token","validity":60},`+status+`}`), nil
 				case 2:
-					if token != "test-token" {
+					if fields.Get("token") != "test-token" {
 						t.Errorf("expected cached token on recheck")
 					}
 					return response(http.StatusNetworkAuthenticationRequired, ""), nil
 				default:
-					if token != "" {
+					if fields.Get("token") != "" {
 						t.Errorf("retry retained rejected token")
 					}
 					return response(http.StatusOK, `{"VERS":{"version":8,"validity":60},`+status+`}`), nil
 				}
 			})})
-			first, err := client.CheckWFCEntitlement(t.Context(), WFCEntitlementRequest{Identity: identity, Config: config})
+			first, err := client.CheckWFCEntitlement(t.Context(), WFCEntitlementRequest{Identity: identity, Config: config, NotificationToken: "subscription-fcm"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			second, err := client.ContinueWFC(t.Context(), first, WebsheetResult{Event: WebsheetEventVoWiFiEntitlementChanged})
+			second, err := first.Continue(t.Context(), WebsheetResult{Event: WebsheetEventVoWiFiEntitlementChanged})
 			if err != nil || !second.Status.Entitled() || second.Configuration.Version != 8 || calls != len(wantVersions) {
 				t.Fatalf("recheck = %+v, requests = %d, err = %v", second, calls, err)
 			}
@@ -147,7 +144,7 @@ func TestWFCResetAndContinuation(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newClient(Config{HTTPClient: &queueDoer{bodies: []string{tt.body}}})
-			got, err := c.CheckWFCEntitlement(context.Background(), WFCEntitlementRequest{Identity: Identity{MCC: "208", MNC: "01", IMSI: "208011234567890"}, AuthToken: AuthToken{Value: "old"}, Config: WFCConfig{Server: "https://example.test", NeedsIMSProvisioning: tt.ims, DefaultServiceEntitlementEnabled: tt.enabled}})
+			got, err := c.CheckWFCEntitlement(context.Background(), WFCEntitlementRequest{Identity: Identity{MCC: "208", MNC: "01", IMSI: "208011234567890"}, AuthToken: AuthToken{Value: "old"}, Config: WFCConfig{Server: "https://example.test", RequestMode: WFCRequestCarrier, NeedsIMSProvisioning: tt.ims, DefaultServiceEntitlementEnabled: tt.enabled}})
 			if (err != nil) != tt.wantError {
 				t.Fatalf("error=%v", err)
 			}
@@ -166,7 +163,7 @@ func TestWFCResetAndContinuation(t *testing.T) {
 		t.Run(fmt.Sprintf("callback_%v", event), func(t *testing.T) {
 			doer := &queueDoer{bodies: []string{`{"APPLICATION":{"AppID":"ap2004","EntitlementStatus":0,"TC_Status":0,"AddrStatus":0,"ProvStatus":0}}`, `{"APPLICATION":{"AppID":"ap2004","EntitlementStatus":1,"TC_Status":2,"AddrStatus":2,"ProvStatus":2}}`}}
 			c := newClient(Config{HTTPClient: doer})
-			previous, err := c.CheckWFCEntitlement(context.Background(), WFCEntitlementRequest{Identity: Identity{MCC: "208", MNC: "01", IMSI: "208011234567890"}, Config: WFCConfig{Server: "https://example.test"}})
+			previous, err := c.CheckWFCEntitlement(context.Background(), WFCEntitlementRequest{Identity: Identity{MCC: "208", MNC: "01", IMSI: "208011234567890"}, Config: WFCConfig{Server: "https://example.test", RequestMode: WFCRequestCarrier}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -277,7 +274,7 @@ func TestWFCResponseIncludesStatusVersionAndToken(t *testing.T) {
 				resp.Header = http.Header{"Set-Cookie": {"session=next"}}
 				return resp, nil
 			})})
-			got, err := client.CheckWFCEntitlement(context.Background(), WFCEntitlementRequest{Identity: Identity{MCC: "208", MNC: "01", IMSI: "208011234567890"}, Config: WFCConfig{Server: "https://example.test"}, AuthToken: AuthToken{Value: "previous"}})
+			got, err := client.CheckWFCEntitlement(context.Background(), WFCEntitlementRequest{Identity: Identity{MCC: "208", MNC: "01", IMSI: "208011234567890"}, Config: WFCConfig{Server: "https://example.test", RequestMode: WFCRequestCarrier}, AuthToken: AuthToken{Value: "previous"}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -702,6 +699,26 @@ func TestWFCActivationMode(t *testing.T) {
 			inProgress: true,
 		},
 		{
+			name: "pending provisioning with unknown terms",
+			status: WFCStatus{
+				EntitlementStatus: WFCEntitlementDisabled,
+				TCStatus:          WFCTCStatus(9),
+				AddrStatus:        WFCAddressAvailable,
+				ProvStatus:        WFCProvisionInProgress,
+			},
+			want: WFCActivationUnavailable,
+		},
+		{
+			name: "pending provisioning with unknown address",
+			status: WFCStatus{
+				EntitlementStatus: WFCEntitlementDisabled,
+				TCStatus:          WFCTCAvailable,
+				AddrStatus:        WFCAddressStatus(9),
+				ProvStatus:        WFCProvisionInProgress,
+			},
+			want: WFCActivationUnavailable,
+		},
+		{
 			name: "entitlement provisioning is in progress",
 			status: WFCStatus{
 				EntitlementStatus: WFCEntitlementProvisioning,
@@ -777,6 +794,41 @@ func TestWFCConfigShouldShowWebFlow(t *testing.T) {
 	}
 }
 
+func TestWFCConfigShouldShowAddressUpdate(t *testing.T) {
+	const portal = "https://portal.example/address"
+	for _, tt := range []struct {
+		name        string
+		entitlement WFCEntitlementStatus
+		provision   WFCProvisionStatus
+		url         string
+		showWebview bool
+		skipInitial bool
+		want        bool
+	}{
+		{"entitled", WFCEntitlementEnabled, WFCProvisionProvisioned, portal, true, false, true},
+		{"skip initial activation", WFCEntitlementEnabled, WFCProvisionNotRequired, portal, true, true, true},
+		{"entitlement disabled", WFCEntitlementDisabled, WFCProvisionProvisioned, portal, true, false, false},
+		{"provisioning", WFCEntitlementProvisioning, WFCProvisionInProgress, portal, true, false, false},
+		{"incomplete provisioning", WFCEntitlementEnabled, WFCProvisionNotProvisioned, portal, true, false, false},
+		{"no portal", WFCEntitlementEnabled, WFCProvisionProvisioned, "", true, false, false},
+		{"webview disabled", WFCEntitlementEnabled, WFCProvisionProvisioned, portal, false, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			status := WFCStatus{
+				EntitlementStatus: tt.entitlement,
+				TCStatus:          WFCTCNotRequired,
+				AddrStatus:        WFCAddressAvailable,
+				ProvStatus:        tt.provision,
+				ServiceFlowURL:    tt.url,
+			}
+			cfg := WFCConfig{ShowVoWiFiWebview: tt.showWebview, SkipActivation: tt.skipInitial}
+			if got := cfg.ShouldShowAddressUpdate(status); got != tt.want {
+				t.Errorf("ShouldShowAddressUpdate() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestWFCAuthTokenValidity(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -828,7 +880,7 @@ func TestCheckWFCEntitlementHandlesEmptyResponse(t *testing.T) {
 				HTTPClient: fakeDoer(func(*http.Request) (*http.Response, error) { return response(200, ""), nil }),
 			}, WFCEntitlementRequest{
 				Identity: Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
-				Config:   WFCConfig{Server: "https://example.test", DefaultServiceEntitlementEnabled: enabled},
+				Config:   WFCConfig{Server: "https://example.test", RequestMode: WFCRequestCarrier, DefaultServiceEntitlementEnabled: enabled},
 			})
 			if err == nil {
 				t.Fatal("empty response succeeded")
@@ -851,6 +903,7 @@ func TestCheckWFCEntitlementKeepsZeroStatusResponse(t *testing.T) {
 			Device:   Device{IMEI: "111111111111111", Vendor: "Google", Model: "Pixel 8 Pro", SoftwareVersion: "15"},
 			Config: WFCConfig{
 				Server:                           "https://example.test/ts43",
+				RequestMode:                      WFCRequestCarrier,
 				DefaultServiceEntitlementEnabled: true,
 			},
 		},
@@ -884,7 +937,7 @@ func TestCheckWFCEntitlementPackageHelper(t *testing.T) {
 		WFCEntitlementRequest{
 			Identity: Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
 			Device:   Device{IMEI: "111111111111111", Vendor: "Google", Model: "Pixel 8 Pro", SoftwareVersion: "15"},
-			Config:   WFCConfig{Server: "https://example.test/ts43", App: AppVoWiFi},
+			Config:   WFCConfig{Server: "https://example.test/ts43", App: AppVoWiFi, RequestMode: WFCRequestCarrier},
 		},
 	)
 	if err != nil {
@@ -892,6 +945,107 @@ func TestCheckWFCEntitlementPackageHelper(t *testing.T) {
 	}
 	if !result.Status.Entitled() {
 		t.Errorf("Entitled() = false, status = %+v", result.Status)
+	}
+}
+
+func wfcHTTPResponse(contentType, body string) *http.Response {
+	reply := response(http.StatusOK, body)
+	reply.Header = http.Header{"Content-Type": {contentType}}
+	return reply
+}
+
+func TestWFCActivationGETAndSourceOnlyContinuation(t *testing.T) {
+	const status = `<wap-provisioningdoc>
+		<characteristic type="TOKEN"><parm name="token" value="cached"/><parm name="validity" value="3600"/></characteristic>
+		<characteristic type="APPLICATION"><parm name="AppID" value="ap2004"/><parm name="EntitlementStatus" value="1"/>
+		<parm name="TC_Status" value="2"/><parm name="AddrStatus" value="2"/><parm name="ProvStatus" value="2"/></characteristic>
+	</wap-provisioningdoc>`
+	calls := 0
+	cfg := Config{Source: Endpoint{Channel: akaChannel{}}, HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 2 {
+			if req.Method != http.MethodPost || req.Header.Get("Accept") != WFCResponseAccept || req.Header.Get("Content-Type") != EAPRelayContentType {
+				t.Fatalf("unexpected relay %s %v", req.Method, req.Header)
+			}
+			return wfcHTTPResponse(WFCResponseAccept, status), nil
+		}
+		fields := req.URL.Query()
+		for key, want := range map[string]string{"app": AppVoWiFi, "vers": "0", "entitlement_version": "2.0", "terminal_id": "111111111111111", "terminal_vendor": "vendorX", "terminal_model": "modelY", "terminal_sw_version": "versionZ", "notif_token": "subscription-fcm", "notif_action": "2"} {
+			if fields.Get(key) != want {
+				t.Errorf("%s = %q, want %q", key, fields.Get(key), want)
+			}
+		}
+		if req.Method != http.MethodGet {
+			t.Fatalf("method = %s", req.Method)
+		}
+		if calls == 1 {
+			if req.Header.Get("Accept") != EAPRelayContentType || fields.Get("EAP_ID") == "" {
+				t.Fatal("missing initial WFC relay negotiation")
+			}
+			return wfcHTTPResponse(EAPRelayContentType, eapRelayBody(t, 1)), nil
+		}
+		if req.Header.Get("Accept") != WFCResponseAccept || fields.Get("token") != "cached" {
+			t.Fatal("missing cached-authentication negotiation")
+		}
+		return wfcHTTPResponse("text/vnd.wap.connectivity", status), nil
+	})}
+	result, err := CheckWFCEntitlement(t.Context(), cfg, WFCEntitlementRequest{
+		Identity: Identity{MCC: "310", MNC: "260", IMSI: "310260123456789"}, Device: Device{IMEI: "111111111111111"},
+		Config: WFCConfig{Server: "https://wfc.example"}, NotificationToken: "subscription-fcm",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := result.Continue(t.Context(), WebsheetResult{Event: WebsheetEventVoWiFiDismissFlow})
+	if err != nil || !cancelled.Cancelled || cancelled.Status != result.Status || calls != 2 {
+		t.Fatalf("cancelled = %t, calls = %d, err = %v", cancelled.Cancelled, calls, err)
+	}
+	other := newClient(Config{HTTPClient: fakeDoer(func(*http.Request) (*http.Response, error) { t.Fatal("recheck used another client"); return nil, nil })})
+	checked, err := other.ContinueWFC(t.Context(), result, WebsheetResult{Event: WebsheetEventVoWiFiEntitlementChanged})
+	if err != nil || !checked.Status.Entitled() || calls != 3 {
+		t.Fatalf("rechecked = %t, calls = %d, err = %v", checked.Status.Entitled(), calls, err)
+	}
+}
+
+func TestWFCActivationRejectsUnexpectedResponses(t *testing.T) {
+	const status = `{"ap2004":{"EntitlementStatus":1,"TC_Status":2,"AddrStatus":2,"ProvStatus":2}}`
+	const xmlStatus = `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="AppID" value="ap2004"/>
+		<parm name="EntitlementStatus" value="1"/><parm name="TC_Status" value="2"/><parm name="AddrStatus" value="2"/>
+		<parm name="ProvStatus" value="2"/></characteristic></wap-provisioningdoc>`
+	for _, tt := range []struct {
+		name, token, contentType, body string
+		afterChallenge                 bool
+	}{
+		{"initial response is XML", "", WFCResponseAccept, xmlStatus, false},
+		{"initial JSON lacks a challenge", "", "application/json", status, false},
+		{"cached token receives JSON", "cached", "application/json", status, false},
+		{"XML has no media type", "cached", "", xmlStatus, false},
+		{"relay has unknown media type", "", "text/plain", xmlStatus, true},
+		{"relay returns JSON configuration", "", "application/json", status, true},
+		{"relay requests a second challenge", "", EAPRelayContentType, eapRelayBody(t, 2), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			cfg := Config{Source: Endpoint{Channel: akaChannel{}}, HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if tt.afterChallenge && calls == 1 {
+					return wfcHTTPResponse(EAPRelayContentType, eapRelayBody(t, 1)), nil
+				}
+				return wfcHTTPResponse(tt.contentType, tt.body), nil
+			})}
+			result, err := CheckWFCEntitlement(t.Context(), cfg, WFCEntitlementRequest{
+				Identity:  Identity{MCC: "310", MNC: "260", IMSI: "310260123456789"},
+				AuthToken: AuthToken{Value: tt.token},
+				Config:    WFCConfig{Server: "https://wfc.example", RequestMode: WFCRequestActivation},
+			})
+			wantCalls := 1
+			if tt.afterChallenge {
+				wantCalls = 2
+			}
+			if err == nil || result.Status.Entitled() || calls != wantCalls {
+				t.Fatalf("calls=%d entitled=%t err=%v", calls, result.Status.Entitled(), err)
+			}
+		})
 	}
 }
 
@@ -950,7 +1104,9 @@ func TestCheckWFCEntitlementUsesCachedToken(t *testing.T) {
 			if got := req.Header.Get("Cookie"); got != "sid=old" {
 				t.Errorf("Cookie = %q, want sid=old", got)
 			}
-			return responseWithCookie(200, `<wap-provisioningdoc><characteristic type="TOKEN"><parm name="token" value="fresh-token"/><parm name="validity" value="3600"/></characteristic><characteristic type="APPLICATION"><parm name="AppID" value="ap2004"/><parm name="EntitlementStatus" value="1"/><parm name="TC_Status" value="2"/><parm name="AddrStatus" value="2"/><parm name="ProvStatus" value="2"/></characteristic></wap-provisioningdoc>`, "sid=new"), nil
+			reply := wfcHTTPResponse(WFCResponseAccept, `<wap-provisioningdoc><characteristic type="TOKEN"><parm name="token" value="fresh-token"/><parm name="validity" value="3600"/></characteristic><characteristic type="APPLICATION"><parm name="AppID" value="ap2004"/><parm name="EntitlementStatus" value="1"/><parm name="TC_Status" value="2"/><parm name="AddrStatus" value="2"/><parm name="ProvStatus" value="2"/></characteristic></wap-provisioningdoc>`)
+			reply.Header.Set("Set-Cookie", "sid=new")
+			return reply, nil
 		}),
 		Source: Endpoint{Channel: fakeChannel{}},
 		Logger: slog.Default(),
@@ -993,13 +1149,13 @@ func TestCheckWFCEntitlementFallsBackFromRejectedCachedToken(t *testing.T) {
 				return response(http.StatusNetworkAuthenticationRequired, ""), nil
 			case query.Get("EAP_ID") != "":
 				requests = append(requests, "eap")
-				return response(200, eapRelayBody(t, 7)), nil
+				return wfcHTTPResponse(EAPRelayContentType, eapRelayBody(t, 7)), nil
 			case req.Method == http.MethodPost:
 				requests = append(requests, "relay")
 				if got := req.Header.Get("Accept"); got != WFCResponseAccept {
 					t.Errorf("relay Accept = %q, want %q", got, WFCResponseAccept)
 				}
-				return response(200, `<wap-provisioningdoc><characteristic type="TOKEN"><parm name="token" value="fresh-token"/></characteristic><characteristic type="APPLICATION"><parm name="AppID" value="ap2004"/><parm name="EntitlementStatus" value="1"/><parm name="TC_Status" value="2"/><parm name="AddrStatus" value="2"/><parm name="ProvStatus" value="2"/></characteristic></wap-provisioningdoc>`), nil
+				return wfcHTTPResponse(WFCResponseAccept, `<wap-provisioningdoc><characteristic type="TOKEN"><parm name="token" value="fresh-token"/></characteristic><characteristic type="APPLICATION"><parm name="AppID" value="ap2004"/><parm name="EntitlementStatus" value="1"/><parm name="TC_Status" value="2"/><parm name="AddrStatus" value="2"/><parm name="ProvStatus" value="2"/></characteristic></wap-provisioningdoc>`), nil
 			default:
 				t.Fatalf("unexpected request: method=%s query=%s", req.Method, req.URL.RawQuery)
 				return response(500, ""), nil

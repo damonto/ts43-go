@@ -6,14 +6,50 @@ import (
 	"testing"
 )
 
+func TestDownloadInfoPortalContinuation(t *testing.T) {
+	const direct = `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="2"/><characteristic type="DownloadInfo"><parm name="SubscriptionServiceURL" value="https://portal.example/transfer"/><parm name="SubscriptionServiceUserData" value="encodedValue=Zm9ybT0x"/><parm name="SubscriptionServiceContentsType" value="application/x-www-form-urlencoded"/></characteristic></characteristic></wap-provisioningdoc>`
+	const delayed = `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":4}}`
+	const ready = `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"SubscriptionServiceURL":"https://portal.example/transfer","SubscriptionServiceUserData":"encodedValue=Zm9ybT0x","SubscriptionServiceContentsType":"application/x-www-form-urlencoded"}}}}`
+	for _, tt := range []struct {
+		name   string
+		bodies []string
+	}{
+		{"manage", []string{direct}},
+		{"download configuration", []string{delayed, ready}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			doer := &queueDoer{bodies: tt.bodies}
+			client := newClient(Config{Entitlement: Entitlement{Server: "https://carrier.example"}, HTTPClient: doer})
+			result, err := client.activate(t.Context(), alignmentOffer(), UserInputResult{Button: MessageButtonUnknown})
+			if err != nil {
+				t.Fatal(err)
+			}
+			event, ok := result.Event.(WebsheetEvent)
+			want := Websheet{URL: "https://portal.example/transfer", UserData: "form=1", ContentsType: "application/x-www-form-urlencoded"}
+			if !ok || result.State != StatePendingWebsheet || event.Websheet != want || result.DownloadConfig.SMDPFQDN != "" {
+				t.Fatalf("state = %v, event = %+v, download = %+v", result.State, result.Event, result.DownloadConfig)
+			}
+			callback := WebsheetResult{Event: WebsheetEventProfileReadyWithActivationCode, ActivationCode: "LPA:1$smdp.example$ready"}
+			result, err = client.Continue(t.Context(), result, ContinueRequest{Websheet: &callback})
+			if err != nil || result.State != StatePendingDownload || result.DownloadConfig.ActivationCode != callback.ActivationCode {
+				t.Fatalf("portal download = %+v, error = %v", result, err)
+			}
+			result, err = client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "installed"})
+			if err != nil || result.State != StateDone || doer.calls != len(tt.bodies) {
+				t.Fatalf("completion = %+v, requests = %d, error = %v", result, doer.calls, err)
+			}
+		})
+	}
+}
+
 func TestWebsheetWaitsForConfiguration(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		event WebsheetCallbackEvent
 	}{{"finish flow", WebsheetEventFinishFlow}, {"check status", WebsheetEventCheckProfileServiceStatus}} {
 		t.Run(tt.name, func(t *testing.T) {
-			client := newClient(Config{Entitlement: Entitlement{Server: "https://example.test"}, HTTPClient: &queueDoer{bodies: []string{`{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":0}}}`}}})
-			result := &Result{State: StatePendingWebsheet, session: &transferSession{offer: &transferOffer{SourceIdentity: Identity{MCC: "450", MNC: "05", IMSI: "450051234567890"}, AuthToken: AuthToken{Value: "auth"}}}}
+			client := newClient(Config{Entitlement: Entitlement{Server: "https://example.test"}, HTTPClient: &queueDoer{bodies: []string{`{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":0}}}`}}})
+			result := pendingResult(StatePendingWebsheet, &transferSession{offer: &transferOffer{SourceIdentity: Identity{MCC: "450", MNC: "05", IMSI: "450051234567890"}, AuthToken: AuthToken{Value: "auth"}}})
 			got, err := client.Continue(t.Context(), result, ContinueRequest{Websheet: &WebsheetResult{Event: tt.event}})
 			if err != nil {
 				t.Fatal(err)
@@ -66,7 +102,7 @@ func TestGoogleTypeTwoFieldsForEachPhase(t *testing.T) {
 				case OperationTempToken:
 					return response(200, `{"APPLICATION":{"OperationResult":1,"TemporaryToken":"temp","TemporaryTokenExpiry":"2030-01-01T00:00:00Z","OperationTargets":"ManageSubscription,AcquireConfiguration"}}`), nil
 				case OperationManage:
-					return response(200, `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":3}}`), nil
+					return response(200, directDownloadResponse), nil
 				default:
 					return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1}}}`), nil
 				}
@@ -119,7 +155,7 @@ func TestWebsheetRemainsUsableAcrossDownloadAndActivation(t *testing.T) {
 						if queries == 1 {
 							return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":0}}}`), nil
 						}
-						return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+						return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 					default:
 						t.Fatal("unexpected operation")
 						return nil, nil
@@ -157,7 +193,7 @@ func TestWebsheetRemainsUsableAcrossDownloadAndActivation(t *testing.T) {
 					t.Fatal("duplicate callback restarted installation")
 				}
 				apply(WebsheetResult{Event: WebsheetEventFinishFlow})
-				if result.State != StateDone || manages != 2 || queries != 3 || authentications != 1 {
+				if result.State != StateDone || manages != 2 || queries != 2 || authentications != 1 {
 					t.Fatalf("state=%v manages=%d queries=%d auth=%d", result.State, manages, queries, authentications)
 				}
 			})
@@ -167,7 +203,7 @@ func TestWebsheetRemainsUsableAcrossDownloadAndActivation(t *testing.T) {
 
 func TestInvalidWebsheetSelectionPreservesPendingFlow(t *testing.T) {
 	client := newClient(Config{})
-	result := &Result{State: StatePendingConfiguration, session: &transferSession{offer: alignmentOffer(), websheetOpen: true}}
+	result := pendingResult(StatePendingConfiguration, &transferSession{offer: alignmentOffer(), websheetOpen: true})
 	result, err := client.Continue(t.Context(), result, ContinueRequest{Websheet: &WebsheetResult{Event: WebsheetEventSelectionCompleted}})
 	if err == nil {
 		t.Fatal("empty selection was accepted")

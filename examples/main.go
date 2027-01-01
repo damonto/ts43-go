@@ -37,11 +37,12 @@ type cliOptions struct {
 	UseSMDSDelayedDownload    bool
 	Version                   string
 	AppName                   string
-	TransferType              int
+	TransferType              ts43.TransferType
 	Timeout                   time.Duration
 	PollInterval              time.Duration
 	PollTimeout               time.Duration
 	AutoRetry511Limit         int
+	AutoRetry511LimitSet      bool
 	SourceDevice              ts43.Device
 	TargetDevice              ts43.Device
 }
@@ -98,36 +99,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		return err
 	}
 
-	sourceCardReader, err := sourceccid.Open(ctx, sourceReader)
+	sourceCard, err := openSIM(ctx, sourceReader, logger)
 	if err != nil {
-		return fmt.Errorf("source reader: %w", err)
+		return fmt.Errorf("open source SIM: %w", err)
 	}
-	sourceSIMReader, err := sourcesim.NewReader(sourceCardReader)
-	if err != nil {
-		if closeErr := sourceCardReader.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close source card reader: %w", closeErr))
-		}
-		return err
-	}
-	sourceCard, err := sourcesim.New(ctx, sourceSIMReader, logger)
-	if err != nil {
-		if closeErr := sourceSIMReader.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close source SIM reader: %w", closeErr))
-		}
-		return err
-	}
-	sourceChannel, err := ts43.NewSource(sourceCard)
-	if err != nil {
-		if closeErr := sourceCard.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close source card: %w", closeErr))
-		}
-		return err
-	}
+	sourceChannel := &readerChannel{card: sourceCard}
 	defer func() {
-		if sourceChannel != nil {
-			if closeErr := sourceChannel.Close(); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("close source reader: %w", closeErr))
-			}
+		if closeErr := sourceChannel.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close source reader: %w", closeErr))
 		}
 	}()
 
@@ -148,9 +127,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 	if err != nil {
 		return fmt.Errorf("create LPA client: %w", err)
 	}
+	closeTargetLPA := func() error {
+		if lpaClient == nil {
+			return nil
+		}
+		active := lpaClient
+		lpaClient = nil
+		return active.Close()
+	}
 	defer func() {
-		if closeErr := lpaClient.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close LPA client: %w", closeErr))
+		if closeErr := closeTargetLPA(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close target LPA: %w", closeErr))
+		}
+	}()
+	targetChannel := &readerChannel{
+		releaseLPA: closeTargetLPA,
+		open:       func(ctx context.Context) (simConnection, error) { return openSIM(ctx, targetReader, logger) },
+	}
+	defer func() {
+		if closeErr := targetChannel.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close target SIM: %w", closeErr))
 		}
 	}()
 
@@ -166,11 +162,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 		if sourceLPAClient != nil {
 			return sourceLPAClient, nil
 		}
-		if sourceChannel == nil {
-			return nil, errors.New("source TS.43 reader is already closed")
-		}
 		err := sourceChannel.Close()
-		sourceChannel = nil
 		if err != nil {
 			return nil, fmt.Errorf("close source TS.43 reader before source LPA: %w", err)
 		}
@@ -205,7 +197,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 			Version:                   opts.Version,
 			UsePost:                   opts.UsePost,
 			SourceSIMType:             opts.SourceSIMType,
-			TransferType:              ts43.TransferType(opts.TransferType),
+			TransferType:              opts.TransferType,
 			UseTempTokenConversion:    opts.UseTempTokenConversion,
 			SetTargetTerminalFields:   opts.SetTargetTerminalFields,
 			RestrictOldTerminalFields: opts.RestrictOldTerminalFields,
@@ -214,6 +206,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 			PollInterval:              opts.PollInterval,
 			PollTimeout:               opts.PollTimeout,
 			AutoRetry511Limit:         opts.AutoRetry511Limit,
+			AutoRetry511LimitSet:      opts.AutoRetry511LimitSet,
 			UseSMDSDelayedDownload:    opts.UseSMDSDelayedDownload,
 		},
 		Source: ts43.Endpoint{
@@ -221,14 +214,98 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 			Device:  opts.SourceDevice,
 		},
 		Target: ts43.Endpoint{
-			Device: opts.TargetDevice,
+			Channel: targetChannel,
+			Device:  opts.TargetDevice,
 		},
 	})
 	if err != nil {
 		return err
 	}
+	defer client.CloseIdleConnections()
 
-	return runTransfer(ctx, reader, stdout, client, lpaClient, sourceLPA)
+	return runTransfer(ctx, reader, stdout, client, transferReaders{sourceLPA: sourceLPA, targetLPA: lpaClient, targetSIM: targetChannel})
+}
+
+type simConnection interface {
+	ts43.Channel
+	io.Closer
+}
+
+type readerChannel struct {
+	card       simConnection
+	open       func(context.Context) (simConnection, error)
+	releaseLPA func() error
+}
+
+func (r *readerChannel) connect(ctx context.Context) (simConnection, error) {
+	if r.card != nil {
+		return r.card, nil
+	}
+	if r.open == nil {
+		return nil, errors.New("SIM reader has been released")
+	}
+	if r.releaseLPA != nil {
+		if err := r.releaseLPA(); err != nil {
+			return nil, fmt.Errorf("release target LPA before SIM authentication: %w", err)
+		}
+		r.releaseLPA = nil
+	}
+	card, err := r.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.card = card
+	return card, nil
+}
+
+func (r *readerChannel) Identity(ctx context.Context) (*ts43.Identity, error) {
+	card, err := r.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return card.Identity(ctx)
+}
+
+func (r *readerChannel) AuthenticateAKA(ctx context.Context, req *ts43.AKARequest) (*ts43.AKAResponse, error) {
+	card, err := r.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return card.AuthenticateAKA(ctx, req)
+}
+
+func (r *readerChannel) Close() error {
+	r.open = nil
+	return r.disconnect()
+}
+
+func (r *readerChannel) disconnect() error {
+	if r.card == nil {
+		return nil
+	}
+	active := r.card
+	r.card = nil
+	return active.Close()
+}
+
+func openSIM(ctx context.Context, name string, logger *slog.Logger) (*ts43.Source, error) {
+	device, err := sourceccid.Open(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := sourcesim.NewReader(device)
+	if err != nil {
+		return nil, errors.Join(err, device.Close())
+	}
+	card, err := sourcesim.New(ctx, reader, logger)
+	if err != nil {
+		return nil, errors.Join(err, reader.Close())
+	}
+	source, err := ts43.NewSource(card)
+	if err != nil {
+		return nil, errors.Join(err, card.Close())
+	}
+	return source, nil
 }
 
 func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
@@ -270,12 +347,12 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	fs.BoolVar(&opts.UseTempTokenConversion, "use-temp-token-conversion", false, "use temporary token for pSIM-to-eSIM conversion")
 	fs.BoolVar(&opts.SetTargetTerminalFields, "set-target-terminal-fields", false, "carrier entitlement setTargetTerminalFields value")
 	fs.BoolVar(&opts.RestrictOldTerminalFields, "restrict-old-terminal-fields", false, "restrict source IDs to GMS types 3/6/7/9 for transfer and 7/9 for update")
-	fs.IntVar(&opts.TransferType, "transfer-type", 0, "TS.43 transfer type from carrier config; Vodafone CZ uses 2 for pSIM and 3 for eSIM")
+	fs.TextVar(&opts.TransferType, "transfer-type", ts43.TransferTypeDisabled, "TS.43 transfer type from carrier config; Vodafone CZ uses 2 for pSIM and 3 for eSIM")
 	fs.BoolVar(&opts.UseSMDSDelayedDownload, "use-smds-delayed-download", false, "handle delayed download through SM-DS discovery")
 	fs.DurationVar(&opts.Timeout, "timeout", opts.Timeout, "HTTP request timeout")
 	fs.DurationVar(&opts.PollInterval, "poll-interval", opts.PollInterval, "default TS.43 polling interval")
 	fs.DurationVar(&opts.PollTimeout, "poll-timeout", opts.PollTimeout, "TS.43 polling timeout")
-	fs.IntVar(&opts.AutoRetry511Limit, "auto-retry-511", 0, "number of automatic retries after HTTP 511")
+	fs.IntVar(&opts.AutoRetry511Limit, "auto-retry-511", 0, "override automatic HTTP 511 retries (0 disables retries)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -293,6 +370,11 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
 	if fs.NArg() > 0 {
 		return cliOptions{}, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 	}
+	fs.Visit(func(option *flag.Flag) {
+		if option.Name == "auto-retry-511" {
+			opts.AutoRetry511LimitSet = true
+		}
+	})
 	if sourcePSIM {
 		opts.SourceSIMType = ts43.SIMTypePSIM
 	}

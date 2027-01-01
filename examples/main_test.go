@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -111,6 +112,21 @@ func TestParseFlagsTransferType(t *testing.T) {
 	}
 	if got.TransferType != 2 {
 		t.Errorf("TransferType = %d, want 2", got.TransferType)
+	}
+}
+
+func TestParseFlagsExplicitRetryLimit(t *testing.T) {
+	for _, tt := range []struct {
+		args  []string
+		set   bool
+		limit int
+	}{
+		{nil, false, 0}, {[]string{"-auto-retry-511=0"}, true, 0}, {[]string{"-auto-retry-511", "2"}, true, 2},
+	} {
+		got, err := parseFlags(tt.args, &bytes.Buffer{})
+		if err != nil || got.AutoRetry511LimitSet != tt.set || got.AutoRetry511Limit != tt.limit {
+			t.Fatalf("args %v: set = %t, limit = %d, err = %v", tt.args, got.AutoRetry511LimitSet, got.AutoRetry511Limit, err)
+		}
 	}
 }
 
@@ -638,6 +654,20 @@ func mustTestICCID(t *testing.T, value string) sgp22.ICCID {
 	return iccid
 }
 
+func TestInstalledICCIDUsesInstallationReceipt(t *testing.T) {
+	installed := mustTestICCID(t, "8900000000000000000")
+	cfg := ts43.DownloadConfig{ProfileICCID: "8910000000000000000"}
+	receipt := &sgp22.LoadBoundProfilePackageResponse{Notification: &sgp22.NotificationMetadata{ICCID: installed}}
+	got, err := installedICCID(nil, io.Discard, cfg, receipt)
+	if err != nil || got != installed.String() {
+		t.Fatalf("installed ICCID = %q, want %q, err = %v", got, installed, err)
+	}
+	got, err = installedICCID(nil, io.Discard, cfg, nil)
+	if err != nil || got != cfg.ProfileICCID {
+		t.Fatalf("fallback ICCID = %q, want %q, err = %v", got, cfg.ProfileICCID, err)
+	}
+}
+
 func TestParseWebsheetCallback(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -649,6 +679,16 @@ func TestParseWebsheetCallback(t *testing.T) {
 		wantIMEI       string
 		wantNext       ts43.Operation
 	}{
+		{
+			name:      "NSDS controller",
+			line:      "NsdsWebSheetController.cancelButtonPressed()",
+			wantEvent: ts43.WebsheetEventVoWiFiDismissFlow,
+		},
+		{
+			name:      "VoWiFi log prefix",
+			line:      `VOWIFI_CALLBACK {"event":"dismissFlow"}`,
+			wantEvent: ts43.WebsheetEventVoWiFiDismissFlow,
+		},
 		{
 			name:      "done command",
 			line:      "DONE AcquireConfiguration",

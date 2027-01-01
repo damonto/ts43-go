@@ -3,7 +3,6 @@ package ts43
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 )
 
@@ -65,39 +64,30 @@ func (c *EntitlementConfigs) Discover(identity Identity, sourceSIMType SIMType) 
 	if c != nil {
 		records = c.records
 	}
-	record, err := selectEntitlementRecord(records, identity)
+	record, err := selectEntitlementRecord(records, identity, sourceSIMType)
 	if err != nil {
 		return Entitlement{}, err
 	}
 	return record.entitlement(sourceSIMType)
 }
 
-func selectEntitlementRecord(records []entitlementRecord, identity Identity) (entitlementRecord, error) {
-	var matches []entitlementRecord
-	bestScore := -1
-	for _, record := range records {
-		score, ok := record.match().googleScore(identity)
-		if !ok || score < bestScore {
-			continue
-		}
-		if score > bestScore {
-			matches = matches[:0]
-			bestScore = score
-		}
-		if slices.ContainsFunc(matches, func(match entitlementRecord) bool {
-			return match.CarrierName == record.CarrierName && match.EntitlementServer == record.EntitlementServer
-		}) {
-			continue
-		}
-		matches = append(matches, record)
+func selectEntitlementRecord(records []entitlementRecord, identity Identity, sourceSIMType SIMType) (entitlementRecord, error) {
+	matches := bestCarrierMatches(records, func(record entitlementRecord) (int, bool) {
+		return record.match().googleScore(identity)
+	})
+	if len(matches) == 0 {
+		return entitlementRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrEntitlementNotFound, mccMNC(identity))
 	}
-	if len(matches) == 1 {
-		return matches[0], nil
+	first := matches[0]
+	config, err := first.entitlement(sourceSIMType)
+	for _, candidate := range matches[1:] {
+		other, otherErr := candidate.entitlement(sourceSIMType)
+		if candidate.CarrierName != first.CarrierName || candidate.EntitlementServer != first.EntitlementServer ||
+			other != config || (otherErr == nil) != (err == nil) {
+			return entitlementRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrEntitlementAmbiguous, mccMNC(identity))
+		}
 	}
-	if len(matches) > 1 {
-		return entitlementRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrEntitlementAmbiguous, mccMNC(identity))
-	}
-	return entitlementRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrEntitlementNotFound, mccMNC(identity))
+	return first, nil
 }
 
 func (r entitlementRecord) match() carrierMatch {
@@ -156,6 +146,7 @@ func (r entitlementRecord) toEntitlement(sourceSIMType SIMType, transferType Tra
 	entitlement.AutoRetry511Limit = 1
 	if r.AutoRetry511Limit != nil {
 		entitlement.AutoRetry511Limit = *r.AutoRetry511Limit
+		entitlement.AutoRetry511LimitSet = *r.AutoRetry511Limit == 0
 	}
 	// GMS's carrier protobuf defaults this flag to true. Keep explicit false
 	// distinct from an omitted field when loading application-supplied records.

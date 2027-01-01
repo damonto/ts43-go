@@ -10,14 +10,11 @@ import (
 var ErrWebsheetDismissed = errors.New("websheet dismissed")
 
 func (c *Client) handleWebsheetResult(ctx context.Context, result *Result, callback WebsheetResult) (*Result, error) {
-	session, err := requireTransferSession(result)
-	if err != nil {
-		return result, err
-	}
+	session := result.session
 	offer := session.offer
 	switch callback.Event {
 	case WebsheetEventProfileReadyWithActivationCode:
-		if session.profileInstalled {
+		if session.profileInstalled || result.State == StatePendingDownload {
 			return result, nil
 		}
 		if callback.ActivationCode == "" {
@@ -27,9 +24,9 @@ func (c *Client) handleWebsheetResult(ctx context.Context, result *Result, callb
 			ActivationCode: callback.ActivationCode,
 			ProfileICCID:   callback.ICCID,
 			IMEI:           callback.IMEI,
-		}, ServiceStatusUnknown)
+		}, session.websheetDownloadStatus)
 	case WebsheetEventProfileReadyWithDefaultSMDP:
-		if session.profileInstalled {
+		if session.profileInstalled || result.State == StatePendingDownload {
 			return result, nil
 		}
 		if callback.SMDPFQDN == "" {
@@ -43,7 +40,7 @@ func (c *Client) handleWebsheetResult(ctx context.Context, result *Result, callb
 			SMDPFQDN:     callback.SMDPFQDN,
 			ProfileICCID: iccid,
 			IMEI:         callback.IMEI,
-		}, ServiceStatusUnknown)
+		}, session.websheetDownloadStatus)
 	case WebsheetEventSelectionCompleted:
 		if session.profileInstalled {
 			return result, nil
@@ -59,9 +56,13 @@ func (c *Client) handleWebsheetResult(ctx context.Context, result *Result, callb
 		if callback.IMEI != "" {
 			offer.SourceDevice.IMEI = callback.IMEI
 		}
-		return c.activate(ctx, offer, UserInputResult{Button: MessageButtonUnknown})
+		return c.submitTransfer(ctx, result, UserInputResult{Button: MessageButtonUnknown})
 	case WebsheetEventDismissFlow:
 		session.websheetOpen = false
+		if !session.profileInstalled {
+			result.setState(StateDismissed, DismissEvent{SubscriptionResult: SubscriptionResultDismiss})
+			c.emit(result.Event)
+		}
 		return result, ErrWebsheetDismissed
 	case WebsheetEventFinishFlow:
 		session.websheetOpen = false
@@ -76,9 +77,11 @@ func (c *Client) handleWebsheetResult(ctx context.Context, result *Result, callb
 		}
 		return c.continueConfiguration(ctx, result)
 	case WebsheetEventDeleteProfileInUse:
-		result.State = StatePendingSourceProfileDeletion
+		if session.profileInstalled {
+			return result, nil
+		}
 		session.sourceProfileICCID = firstNonEmpty(callback.ICCID, session.sourceProfileICCID, offer.SourceDevice.ICCID, offer.SourceIdentity.ICCID)
-		result.Event = SourceProfileDeletionEvent{ICCID: session.sourceProfileICCID}
+		result.setState(StatePendingSourceProfileDeletion, SourceProfileDeletionEvent{ICCID: session.sourceProfileICCID})
 		c.emit(result.Event)
 		return result, nil
 	default:
@@ -87,11 +90,7 @@ func (c *Client) handleWebsheetResult(ctx context.Context, result *Result, callb
 }
 
 func (c *Client) continueWebsheetNextAction(ctx context.Context, result *Result, next Operation) (*Result, error) {
-	session, err := requireTransferSession(result)
-	if err != nil {
-		return result, err
-	}
-	offer := session.offer
+	session := result.session
 	if next == "" {
 		next = OperationAcquireConf
 	}
@@ -104,7 +103,7 @@ func (c *Client) continueWebsheetNextAction(ctx context.Context, result *Result,
 	case OperationAcquireConf:
 		return c.continueConfiguration(ctx, result)
 	case OperationManage:
-		return c.activate(ctx, offer, UserInputResult{Button: MessageButtonUnknown})
+		return c.submitTransfer(ctx, result, UserInputResult{Button: MessageButtonUnknown})
 	default:
 		return result, fmt.Errorf("unsupported websheet next action %q", next)
 	}

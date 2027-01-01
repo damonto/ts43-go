@@ -193,11 +193,21 @@ func (e *HTTPError) Error() string {
 }
 
 func DoRaw(ctx context.Context, client HTTPDoer, req *http.Request) ([]byte, []*http.Cookie, error) {
+	reply, err := doRaw(ctx, client, req)
+	return reply.body, reply.cookies, err
+}
+
+type rawHTTPResponse struct {
+	body        []byte
+	cookies     []*http.Cookie
+	contentType string
+}
+
+func doRaw(ctx context.Context, client HTTPDoer, req *http.Request) (rawHTTPResponse, error) {
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return rawHTTPResponse{}, err
 	}
-	cookies := resp.Cookies()
 	data, readErr := io.ReadAll(resp.Body)
 	closeErr := resp.Body.Close()
 	if readErr != nil {
@@ -207,13 +217,15 @@ func DoRaw(ctx context.Context, client HTTPDoer, req *http.Request) ([]byte, []*
 		closeErr = fmt.Errorf("close HTTP response body: %w", closeErr)
 	}
 	if err := errors.Join(readErr, closeErr); err != nil {
-		return nil, nil, err
+		return rawHTTPResponse{}, err
 	}
+	reply := rawHTTPResponse{cookies: resp.Cookies(), contentType: resp.Header.Get("Content-Type")}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, cookies, &HTTPError{StatusCode: resp.StatusCode, Header: resp.Header, Body: data}
+		return reply, &HTTPError{StatusCode: resp.StatusCode, Header: resp.Header, Body: data}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return rawHTTPResponse{}, err
 	}
-	return data, cookies, nil
+	reply.body = data
+	return reply, nil
 }

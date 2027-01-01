@@ -319,6 +319,9 @@ func RespondToChallengeBase64(challenge *AKAChallenge, response *AKAResponse, id
 }
 
 func RespondToChallenge(challenge *AKAChallenge, response *AKAResponse, identity string) ([]byte, error) {
+	if challenge == nil || response == nil {
+		return nil, errors.New("AKA challenge and SIM response are required")
+	}
 	if len(response.Auts) > 0 {
 		if len(response.Auts) != 14 {
 			return nil, fmt.Errorf("AUTS length %d, want 14", len(response.Auts))

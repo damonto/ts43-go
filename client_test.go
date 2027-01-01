@@ -111,6 +111,70 @@ func TestZeroValidityAuthTokenExpiresImmediately(t *testing.T) {
 	}
 }
 
+type resyncChannel struct {
+	akaChannel
+	attempts int
+}
+
+func (c *resyncChannel) AuthenticateAKA(ctx context.Context, req *AKARequest) (*AKAResponse, error) {
+	c.attempts++
+	if c.attempts == 1 {
+		return &AKAResponse{Auts: make([]byte, 14)}, nil
+	}
+	return c.akaChannel.AuthenticateAKA(ctx, req)
+}
+
+func TestRelayVerifiesSubscriptionAndResynchronization(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		changed, newChallenge bool
+	}{
+		{"SIM changed", true, false},
+		{"carrier omits new challenge", false, false},
+		{"carrier supplies new challenge", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			channel := new(resyncChannel)
+			identity, err := channel.Identity(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.changed {
+				identity.IMSI = "001010000000001"
+			}
+			client := newClient(Config{Source: Endpoint{Channel: channel}, Entitlement: Entitlement{Server: "https://example.test"}, HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet {
+					return response(200, eapRelayBody(t, 1)), nil
+				}
+				if channel.attempts == 1 {
+					if req.Header.Get("Accept") != EAPRelayContentType {
+						t.Fatalf("resynchronization Accept = %q", req.Header.Get("Accept"))
+					}
+					if tt.newChallenge {
+						return response(200, eapRelayBody(t, 2)), nil
+					}
+				}
+				return response(200, `{"TOKEN":{"token":"issued"}}`), nil
+			})})
+			token, err := client.Authenticate(t.Context(), *identity, Device{})
+			switch {
+			case tt.changed:
+				if !errors.Is(err, ErrSIMChanged) || channel.attempts != 0 {
+					t.Fatalf("SIM calls = %d, err = %v", channel.attempts, err)
+				}
+			case tt.newChallenge:
+				if err != nil || token.Value != "issued" || channel.attempts != 2 {
+					t.Fatalf("SIM calls = %d, token issued = %t, err = %v", channel.attempts, token.Value != "", err)
+				}
+			default:
+				if err == nil || token.Value != "" {
+					t.Fatal("accepted authentication before resynchronization completed")
+				}
+			}
+		})
+	}
+}
+
 func TestCredentialExpiryAndRejection(t *testing.T) {
 	now := time.Date(2026, 10, 4, 0, 0, 0, 0, time.UTC)
 	for _, temporary := range []bool{false, true} {
@@ -172,7 +236,7 @@ func TestTemporaryCredentialRefreshFlow(t *testing.T) {
 					if q.Get("temporary_token") == "old-temp" {
 						return response(tt.status, ""), nil
 					}
-					return response(200, `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":3}}`), nil
+					return response(200, directDownloadResponse), nil
 				default:
 					t.Fatalf("unexpected operation %q", op)
 					return nil, errors.New("unexpected operation")
@@ -189,7 +253,7 @@ func TestTemporaryCredentialRefreshFlow(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || result.State != StateDone {
+			if err != nil || result.State != StatePendingDownload {
 				t.Fatalf("result=%+v, error=%v", result, err)
 			}
 			want := []string{":", "CheckEligibility:", "AcquireTemporaryToken:", "ManageSubscription:fresh-temp"}
@@ -248,7 +312,7 @@ func TestGoogleAuthenticationRetryPreservesIdentity(t *testing.T) {
 							case OperationCheck:
 								return response(200, `{"ap2009":{"OperationResult":1,"PrimaryAppEligibility":1}}`), nil
 							case OperationManage:
-								return response(200, `{"ap2009":{"OperationResult":1,"SubscriptionResult":3}}`), nil
+								return response(200, directDownloadResponse), nil
 							default:
 								t.Fatalf("unexpected operation %q", fields.Get("operation"))
 								return nil, nil
@@ -258,8 +322,8 @@ func TestGoogleAuthenticationRetryPreservesIdentity(t *testing.T) {
 					if transfer {
 						var result *Result
 						result, err = client.Transfer(t.Context())
-						if tt.wantStatus == 0 && err == nil && result.State != StateDone {
-							t.Errorf("transfer state = %v, want done", result.State)
+						if tt.wantStatus == 0 && err == nil && result.State != StatePendingDownload {
+							t.Errorf("transfer state = %v, want pending download", result.State)
 						}
 					} else {
 						var token AuthToken
@@ -313,7 +377,7 @@ func TestGoogleTransferRelayNegotiatesXML(t *testing.T) {
 		}
 		return response(200, `<wap-provisioningdoc/>`), nil
 	})})
-	if _, _, err := client.postRelay(t.Context(), "synthetic-eap-packet", ServiceEntitlementRequest{App: AppODSAPrimary}, nil); err != nil {
+	if _, _, err := (entitlementTransport{client: client}).postRelay(t.Context(), "synthetic-eap-packet", ServiceEntitlementRequest{App: AppODSAPrimary}, nil, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -333,11 +397,11 @@ func TestClientUsesDefaultLogger(t *testing.T) {
 	if client.runtime.logger == nil {
 		t.Fatal("Logger = nil, want default logger")
 	}
-	_, _, err = client.call(
-		context.Background(),
+	_, _, err = client.callWithChannel(
+		context.Background(), client.transfer.source.Channel,
 		Identity{ICCID: "8910000000000000000", IMSI: "310260123456789", MCC: "310", MNC: "260"},
 		client.baseRequest(Device{IMEI: "111111111111111"}, "", ""),
-		ODSAOperation{},
+		ODSAOperation{}, basicOperationResponse,
 	)
 	if err != nil {
 		t.Fatalf("call() error = %v", err)
@@ -398,17 +462,29 @@ func TestEAPRelayUsesLatestCookies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	_, _, err = client.call(
-		context.Background(),
+	_, _, err = client.callWithChannel(
+		context.Background(), client.transfer.source.Channel,
 		Identity{ICCID: "8910000000000000000", IMSI: "310260123456789", MCC: "310", MNC: "260"},
 		client.baseRequest(Device{IMEI: "111111111111111"}, "", ""),
-		ODSAOperation{},
+		ODSAOperation{}, basicOperationResponse,
 	)
 	if err != nil {
 		t.Fatalf("call() error = %v", err)
 	}
 	if calls != 3 {
 		t.Errorf("HTTP calls = %d, want 3", calls)
+	}
+}
+
+func TestAcquireTemporaryTokenRequiresOperationSuccess(t *testing.T) {
+	for _, result := range []string{"", `"OperationResult":0,`} {
+		body := `{"APPLICATION":{` + result + `"TemporaryToken":"issued","TemporaryTokenExpiry":"2030-01-01T00:00:00Z","OperationTargets":"ManageSubscription,AcquireConfiguration"}}`
+		client := newClient(Config{Entitlement: Entitlement{Server: "https://carrier.example"}, HTTPClient: &queueDoer{bodies: []string{body}}})
+		tokens, err := client.AcquireTemporaryToken(t.Context(), SubscriptionTransferRequest{}, AuthToken{Value: "source"})
+		var denied *CarrierDeniedError
+		if !errors.As(err, &denied) || denied.Operation != OperationTempToken || tokens.Temporary.Value != "" {
+			t.Errorf("result field %q: error = %v, token issued = %t", result, err, tokens.Temporary.Value != "")
+		}
 	}
 }
 
@@ -517,7 +593,7 @@ func TestTransferRefreshesAuthAroundEligibility(t *testing.T) {
 					if got := query.Get("temporary_token"); got != "" {
 						t.Errorf("ManageSubscription temporary_token = %q, want empty", got)
 					}
-					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+					return response(200, directDownloadResponse), nil
 				default:
 					t.Fatalf("unexpected operation %q", query.Get("operation"))
 					return response(500, ""), nil
@@ -546,7 +622,7 @@ func TestTransferRefreshesAuthAroundEligibility(t *testing.T) {
 					if got := query.Get("temporary_token"); got != "" {
 						t.Errorf("ManageSubscription temporary_token = %q, want empty", got)
 					}
-					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+					return response(200, directDownloadResponse), nil
 				default:
 					t.Fatalf("unexpected operation %q", query.Get("operation"))
 					return response(500, ""), nil
@@ -580,7 +656,7 @@ func TestTransferRefreshesAuthAroundEligibility(t *testing.T) {
 					if got := query.Get("temporary_token"); got != "" {
 						t.Errorf("ManageSubscription temporary_token = %q, want empty", got)
 					}
-					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+					return response(200, directDownloadResponse), nil
 				default:
 					t.Fatalf("unexpected operation %q", query.Get("operation"))
 					return response(500, ""), nil
@@ -611,7 +687,7 @@ func TestTransferRefreshesAuthAroundEligibility(t *testing.T) {
 					if got := query.Get("temporary_token"); got != "tmp" {
 						t.Errorf("ManageSubscription temporary_token = %q, want tmp", got)
 					}
-					return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+					return response(200, directDownloadResponse), nil
 				default:
 					t.Fatalf("unexpected operation %q", query.Get("operation"))
 					return response(500, ""), nil
@@ -649,7 +725,7 @@ func TestTransferRefreshesAuthAroundEligibility(t *testing.T) {
 						}
 						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="TemporaryToken" value="tmp"/><parm name="TemporaryTokenExpiry" value="2030-01-01T00:00:00Z"/><parm name="OperationTargets" value="ManageSubscription,AcquireConfiguration"/></characteristic></wap-provisioningdoc>`), nil
 					case OperationManage:
-						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+						return response(200, directDownloadResponse), nil
 					default:
 						t.Fatalf("unexpected operation %q", query.Get("operation"))
 						return response(500, ""), nil
@@ -685,7 +761,7 @@ func TestTransferRefreshesAuthAroundEligibility(t *testing.T) {
 						}
 						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="TemporaryToken" value="tmp"/><parm name="TemporaryTokenExpiry" value="2030-01-01T00:00:00Z"/><parm name="OperationTargets" value="ManageSubscription,AcquireConfiguration"/></characteristic></wap-provisioningdoc>`), nil
 					case OperationManage:
-						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`), nil
+						return response(200, directDownloadResponse), nil
 					default:
 						t.Fatalf("unexpected operation %q", query.Get("operation"))
 						return response(500, ""), nil
@@ -711,7 +787,7 @@ func TestTransferRefreshesAuthAroundEligibility(t *testing.T) {
 						calls = append(calls, "manage")
 					case OperationAcquireConf:
 						calls = append(calls, "acquire")
-						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
+						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/><parm name="ProfileIccid" value="8900000000000000000"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
 					}
 					return tt.do(t, req)
 				}),
@@ -808,13 +884,13 @@ func TestPostRelayRequestShape(t *testing.T) {
 				Logger:      slog.Default(),
 			})
 
-			_, _, err := client.postRelay(context.Background(), tt.packet, ServiceEntitlementRequest{
+			_, _, err := (entitlementTransport{client: client}).postRelay(context.Background(), tt.packet, ServiceEntitlementRequest{
 				TerminalID:       "111111111111111",
 				TerminalVendor:   "Google",
 				TerminalModel:    "Pixel 8 Pro",
 				TerminalSoftware: "15/AP3A.240905.015",
 				Accept:           tt.accept,
-			}, tt.cookies)
+			}, tt.cookies, false)
 			if err != nil {
 				t.Fatalf("postRelay() error = %v", err)
 			}

@@ -1,15 +1,11 @@
 package ts43
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/http/cookiejar"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -23,7 +19,7 @@ type Client struct {
 type clientRuntime struct {
 	logger             *slog.Logger
 	httpClient         HTTPDoer
-	defaultHTTPClient  bool
+	defaultTransport   http.RoundTripper
 	explicitTimeout    bool
 	explicitRetryLimit bool
 	events             chan<- Event
@@ -32,14 +28,15 @@ type clientRuntime struct {
 }
 
 type transferDefaults struct {
-	entitlements *EntitlementConfigs
-	entitlement  Entitlement
-	source       Endpoint
-	target       Endpoint
-	companion    Device
-	appVersion   string
-	clientTS43   string
-	realm        string
+	entitlements      *EntitlementConfigs
+	entitlement       Entitlement
+	notificationToken string
+	source            Endpoint
+	target            Endpoint
+	companion         Device
+	appVersion        string
+	clientTS43        string
+	realm             string
 }
 
 // TransferTokenResult carries the source auth token and, for transfer types
@@ -55,19 +52,7 @@ type transferCredential struct {
 	temporaryToken bool
 }
 
-type eapRelayPacket struct {
-	Packet string `json:"eap-relay-packet"`
-}
-
-type entitlementTransport struct {
-	client  *Client
-	channel Channel
-}
-
-const (
-	defaultEntitlementTimeout = 30 * time.Second
-	maxEAPRelayRounds         = 4
-)
+const defaultEntitlementTimeout = 30 * time.Second
 
 func New(cfg *Config) (*Client, error) {
 	if cfg == nil {
@@ -90,15 +75,17 @@ func newClient(cfg Config) *Client {
 		cfg.Logger = slog.Default()
 	}
 	explicitTimeout := cfg.Entitlement.Timeout != 0
-	explicitRetryLimit := cfg.Entitlement.AutoRetry511Limit != 0
+	explicitRetryLimit := cfg.Entitlement.AutoRetry511Limit != 0 || cfg.Entitlement.AutoRetry511LimitSet
 	cfg.Entitlement.TransferType = selectedTransferType(cfg.Entitlement)
 	if cfg.Entitlement.Timeout == 0 {
 		cfg.Entitlement.Timeout = defaultEntitlementTimeout
 	}
 	cfg.HTTPClient = withTS43Transport(cfg.Logger, cfg.HTTPClient)
-	defaultHTTPClient := cfg.HTTPClient == nil
+	var defaultTransport http.RoundTripper
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = NewHTTPClient(cfg.Logger, cfg.Entitlement.Timeout)
+		client := NewHTTPClient(cfg.Logger, cfg.Entitlement.Timeout)
+		defaultTransport = client.Transport
+		cfg.HTTPClient = client
 	}
 	if cfg.Entitlement.PollInterval == 0 {
 		cfg.Entitlement.PollInterval = time.Minute
@@ -106,14 +93,14 @@ func newClient(cfg Config) *Client {
 	if cfg.Entitlement.PollTimeout == 0 {
 		cfg.Entitlement.PollTimeout = 10 * time.Minute
 	}
-	if cfg.Entitlement.AutoRetry511Limit == 0 {
+	if !explicitRetryLimit {
 		cfg.Entitlement.AutoRetry511Limit = 1
 	}
 	return &Client{
 		runtime: clientRuntime{
 			logger:             cfg.Logger,
 			httpClient:         cfg.HTTPClient,
-			defaultHTTPClient:  defaultHTTPClient,
+			defaultTransport:   defaultTransport,
 			explicitTimeout:    explicitTimeout,
 			explicitRetryLimit: explicitRetryLimit,
 			events:             cfg.Events,
@@ -121,14 +108,15 @@ func newClient(cfg Config) *Client {
 			sleep:              cfg.Sleep,
 		},
 		transfer: transferDefaults{
-			entitlement:  cfg.Entitlement,
-			entitlements: cfg.Entitlements,
-			source:       cfg.Source,
-			target:       cfg.Target,
-			companion:    cfg.Companion,
-			appVersion:   cfg.AppVersion,
-			clientTS43:   cfg.ClientTS43,
-			realm:        cfg.Realm,
+			entitlement:       cfg.Entitlement,
+			entitlements:      cfg.Entitlements,
+			notificationToken: cfg.TransferNotificationToken,
+			source:            cfg.Source,
+			target:            cfg.Target,
+			companion:         cfg.Companion,
+			appVersion:        cfg.AppVersion,
+			clientTS43:        cfg.ClientTS43,
+			realm:             cfg.Realm,
 		},
 	}
 }
@@ -136,6 +124,10 @@ func newClient(cfg Config) *Client {
 // Authenticate obtains an authentication token, retrying HTTP 511 responses up
 // to Entitlement.AutoRetry511Limit times.
 func (c *Client) Authenticate(ctx context.Context, identity Identity, device Device) (AuthToken, error) {
+	c, err := c.forIdentity(identity)
+	if err != nil {
+		return AuthToken{}, err
+	}
 	for attempt := 0; ; attempt++ {
 		token, err := c.authenticate(ctx, c.transfer.source.Channel, identity, device)
 		if !isHTTPStatus(err, http.StatusNetworkAuthenticationRequired) || attempt >= c.transfer.entitlement.AutoRetry511Limit {
@@ -149,7 +141,7 @@ func (c *Client) Authenticate(ctx context.Context, identity Identity, device Dev
 func (c *Client) authenticate(ctx context.Context, channel Channel, identity Identity, device Device) (AuthToken, error) {
 	req := c.baseRequest(device, "", "")
 	op := ODSAOperation{}
-	resp, cookies, err := c.callWithChannel(ctx, channel, identity, req, op)
+	resp, cookies, err := c.callWithChannel(ctx, channel, identity, req, op, basicOperationResponse)
 	if err != nil {
 		return AuthToken{}, err
 	}
@@ -161,6 +153,10 @@ func (c *Client) authenticate(ctx context.Context, channel Channel, identity Ide
 }
 
 func (c *Client) AcquireTemporaryToken(ctx context.Context, req SubscriptionTransferRequest, auth AuthToken) (TransferTokenResult, error) {
+	c, err := c.forIdentity(req.Identity)
+	if err != nil {
+		return TransferTokenResult{}, err
+	}
 	return c.acquireTemporaryToken(ctx, c.transfer.source.Channel, req.Identity, req.Source, auth)
 }
 
@@ -168,11 +164,11 @@ func (c *Client) acquireTemporaryToken(ctx context.Context, channel Channel, ide
 	req := c.authRequest(source, auth)
 	op := temporaryTokenOperation()
 	c.addOptionalOperationFields(&op)
-	resp, cookies, err := c.callWithChannel(ctx, channel, identity, req, op)
+	resp, cookies, err := c.callWithChannel(ctx, channel, identity, req, op, basicOperationResponse)
 	if err != nil {
 		return TransferTokenResult{}, err
 	}
-	if resp.OperationResult != OperationResultUnknown && resp.OperationResult != OperationResultSuccess {
+	if resp.OperationResult != OperationResultSuccess {
 		return TransferTokenResult{}, &CarrierDeniedError{Operation: OperationTempToken, Result: resp}
 	}
 	if resp.TemporaryToken == "" {
@@ -197,6 +193,10 @@ func (c *Client) acquireTemporaryToken(ctx context.Context, channel Channel, ide
 }
 
 func (c *Client) CheckEligibility(ctx context.Context, req SubscriptionTransferRequest, auth AuthToken) (AuthToken, error) {
+	c, err := c.forIdentity(req.Identity)
+	if err != nil {
+		return AuthToken{}, err
+	}
 	return c.checkEligibility(ctx, c.transfer.source.Channel, req.Identity, req.Source, req.Target, auth)
 }
 
@@ -207,7 +207,7 @@ func (c *Client) checkEligibility(ctx context.Context, channel Channel, identity
 		op.TargetTerminalID = targetTerminalID(c.transfer.entitlement, target)
 	}
 	c.addOptionalOperationFields(&op)
-	resp, cookies, err := c.callWithChannel(ctx, channel, identity, req, op)
+	resp, cookies, err := c.callWithChannel(ctx, channel, identity, req, op, basicOperationResponse)
 	if err != nil {
 		return AuthToken{}, err
 	}
@@ -226,8 +226,12 @@ func (c *Client) ManageSubscriptionWithTemporaryToken(ctx context.Context, req M
 }
 
 func (c *Client) manageSubscription(ctx context.Context, identity Identity, source Device, target Device, credential transferCredential, answer UserInputResult) (*ODSAResponse, error) {
+	c, err := c.forIdentity(identity)
+	if err != nil {
+		return nil, err
+	}
 	req, op := c.manageSubscriptionRequest(ManageSubscriptionRequest{Source: source, Target: target, UserInput: answer}, credential)
-	resp, _, err := c.call(ctx, identity, req, op)
+	resp, _, err := c.callWithChannel(ctx, c.transfer.source.Channel, identity, req, op, transferSubscriptionResponse)
 	if err != nil {
 		return resp, err
 	}
@@ -254,12 +258,19 @@ func (c *Client) AcquireConfigurationWithTemporaryToken(ctx context.Context, req
 }
 
 func (c *Client) acquireConfiguration(ctx context.Context, identity Identity, source Device, target Device, credential transferCredential) (*ODSAResponse, error) {
+	c, err := c.forIdentity(identity)
+	if err != nil {
+		return nil, err
+	}
 	reqDevice := transferRequestDevice(c.transfer.entitlement, source, target)
 	req := c.transferRequest(reqDevice, credential)
 	op := acquireConfigurationOperation(c.transfer.entitlement, source, target)
 	c.addOptionalOperationFields(&op)
-	resp, _, err := c.call(ctx, identity, req, op)
-	return checkedConfiguration(resp, err)
+	resp, _, err := c.callWithChannel(ctx, c.transfer.source.Channel, identity, req, op, downloadConfigurationResponse)
+	if err == nil && resp.OperationResult != OperationResultSuccess {
+		err = &CarrierDeniedError{Operation: OperationAcquireConf, Result: resp}
+	}
+	return resp, err
 }
 
 func (c *Client) UpdateSubscription(ctx context.Context, req SubscriptionTransferRequest, auth AuthToken) (*ODSAResponse, error) {
@@ -271,6 +282,10 @@ func (c *Client) UpdateSubscriptionWithTemporaryToken(ctx context.Context, req S
 }
 
 func (c *Client) updateSubscription(ctx context.Context, identity Identity, source Device, target Device, credential transferCredential) (*ODSAResponse, error) {
+	c, err := c.forIdentity(identity)
+	if err != nil {
+		return nil, err
+	}
 	return c.updateSubscriptionOnChannel(ctx, c.transfer.source.Channel, identity, source, target, credential)
 }
 
@@ -278,7 +293,7 @@ func (c *Client) updateSubscriptionOnChannel(ctx context.Context, channel Channe
 	req := c.activationRequest(target, credential)
 	op := updateSubscriptionOperation(c.transfer.entitlement, source, target)
 	c.addOptionalOperationFields(&op)
-	resp, _, err := c.callWithChannel(ctx, channel, identity, req, op)
+	resp, _, err := c.callWithChannel(ctx, channel, identity, req, op, basicOperationResponse)
 	if err != nil {
 		return resp, err
 	}
@@ -297,6 +312,10 @@ func (c *Client) AcquireActivationConfigurationWithTemporaryToken(ctx context.Co
 }
 
 func (c *Client) acquireActivationConfiguration(ctx context.Context, identity Identity, target Device, credential transferCredential) (*ODSAResponse, error) {
+	c, err := c.forIdentity(identity)
+	if err != nil {
+		return nil, err
+	}
 	return c.acquireActivationConfigurationOnChannel(ctx, c.transfer.source.Channel, identity, target, credential)
 }
 
@@ -304,154 +323,28 @@ func (c *Client) acquireActivationConfigurationOnChannel(ctx context.Context, ch
 	req := c.activationRequest(target, credential)
 	op := activationConfigurationOperation(target)
 	c.addOptionalOperationFields(&op)
-	resp, _, err := c.callWithChannel(ctx, channel, identity, req, op)
-	return checkedConfiguration(resp, err)
-}
-
-func checkedConfiguration(resp *ODSAResponse, err error) (*ODSAResponse, error) {
+	resp, _, err := c.callWithChannel(ctx, channel, identity, req, op, activationConfigurationResponse)
 	if err != nil {
 		return resp, err
 	}
-	// Some Google servers omit OperationResult. An explicit rejection must
-	// never be interpreted as download or activation readiness.
-	if resp.OperationResult != OperationResultUnknown && resp.OperationResult != OperationResultSuccess {
+	if resp.operationResultPresent && resp.OperationResult != OperationResultSuccess {
 		return resp, &CarrierDeniedError{Operation: OperationAcquireConf, Result: resp}
 	}
 	return resp, nil
 }
 
-func (c *Client) call(ctx context.Context, identity Identity, req ServiceEntitlementRequest, op ODSAOperation) (*ODSAResponse, []string, error) {
-	return c.callWithChannel(ctx, c.transfer.source.Channel, identity, req, op)
-}
-
-func (c *Client) callWithChannel(ctx context.Context, channel Channel, identity Identity, req ServiceEntitlementRequest, op ODSAOperation) (*ODSAResponse, []string, error) {
-	body, cookies, err := c.callRawWithChannel(ctx, channel, identity, req, op)
+func (c *Client) callWithChannel(ctx context.Context, channel Channel, identity Identity, req ServiceEntitlementRequest, op ODSAOperation, kind odsaResponseKind) (*ODSAResponse, []string, error) {
+	transport := entitlementTransport{client: c, channel: channel}
+	body, cookies, err := transport.callRaw(ctx, identity, req, op)
 	if err != nil {
 		return nil, cookies, err
 	}
 	var resp ODSAResponse
-	if err := resp.UnmarshalBinary(body); err != nil {
+	if err := resp.decode(body, kind); err != nil {
 		return nil, cookies, err
 	}
 	resp.cookies = cookies
 	return &resp, cookies, nil
-}
-
-func (c *Client) callRawWithChannel(ctx context.Context, channel Channel, identity Identity, req ServiceEntitlementRequest, op ODSAOperation) ([]byte, []string, error) {
-	return entitlementTransport{client: c, channel: channel}.callRaw(ctx, identity, req, op)
-}
-
-func (t entitlementTransport) callRaw(ctx context.Context, identity Identity, req ServiceEntitlementRequest, op ODSAOperation, additionalApps ...string) ([]byte, []string, error) {
-	c := t.client
-	httpReq, err := buildHTTPRequest(ctx, c.transfer.entitlement, identity, req, op, c.clientTS43(), c.realm(), additionalApps...)
-	if err != nil {
-		return nil, nil, err
-	}
-	c.runtime.logger.Debug("TS.43 request", "method", httpReq.Method, "url", httpReq.URL.String(), "auth", authMode(req))
-	body, cookies, err := DoRaw(ctx, t.client.runtime.httpClient, httpReq)
-	if err != nil {
-		return nil, cookieHeaders(cookies), err
-	}
-	body, cookies, err = t.eapRelay(ctx, identity, body, req, cookies)
-	if err != nil {
-		return nil, cookieHeaders(cookies), err
-	}
-	return body, cookieHeaders(cookies), nil
-}
-
-func (t entitlementTransport) eapRelay(ctx context.Context, identity Identity, body []byte, req ServiceEntitlementRequest, cookies []*http.Cookie) ([]byte, []*http.Cookie, error) {
-	c := t.client
-	serverURL, err := url.Parse(c.transfer.entitlement.Server)
-	if err != nil {
-		return nil, cookies, fmt.Errorf("parse entitlement URL: %w", err)
-	}
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		return nil, cookies, fmt.Errorf("create entitlement cookie jar: %w", err)
-	}
-	seed := &http.Request{Header: make(http.Header)}
-	for _, header := range req.Cookies {
-		seed.Header.Add("Cookie", header)
-	}
-	// Return the complete effective cookie set so callers do not resurrect
-	// cookies deleted during authentication or a token-authenticated request.
-	jar.SetCookies(serverURL, seed.Cookies())
-	jar.SetCookies(serverURL, cookies)
-	responseCookies := jar.Cookies(serverURL)
-	for attempt := 0; ; attempt++ {
-		packet := relayPacket(body)
-		if packet == "" {
-			return body, responseCookies, nil
-		}
-		if attempt == maxEAPRelayRounds {
-			return nil, responseCookies, errors.New("EAP-AKA relay exhausted")
-		}
-		var challenge AKAChallenge
-		if err := challenge.UnmarshalText([]byte(packet)); err != nil {
-			return nil, responseCookies, err
-		}
-		if t.channel == nil {
-			return nil, responseCookies, errors.New("EAP-AKA channel is required")
-		}
-		akaResp, err := t.channel.AuthenticateAKA(ctx, challenge.AuthenticationRequest())
-		if err != nil {
-			return nil, responseCookies, err
-		}
-		eapID, err := IMSIEAPIdentity(mccMNC(identity), identity.IMSI, c.realm())
-		if err != nil {
-			return nil, responseCookies, err
-		}
-		responseText, err := RespondToChallengeBase64(&challenge, akaResp, eapID)
-		if err != nil {
-			return nil, responseCookies, err
-		}
-		next, nextCookies, err := t.postRelay(ctx, responseText, req, responseCookies)
-		jar.SetCookies(serverURL, nextCookies)
-		responseCookies = jar.Cookies(serverURL)
-		if err != nil {
-			return nil, responseCookies, err
-		}
-		body = next
-	}
-}
-
-func (c *Client) postRelay(ctx context.Context, packet string, req ServiceEntitlementRequest, cookies []*http.Cookie) ([]byte, []*http.Cookie, error) {
-	return entitlementTransport{client: c}.postRelay(ctx, packet, req, cookies)
-}
-
-func (t entitlementTransport) postRelay(ctx context.Context, packet string, req ServiceEntitlementRequest, cookies []*http.Cookie) ([]byte, []*http.Cookie, error) {
-	c := t.client
-	data, err := json.Marshal(eapRelayPacket{Packet: packet})
-	if err != nil {
-		return nil, nil, err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.transfer.entitlement.Server, bytes.NewReader(data))
-	if err != nil {
-		return nil, nil, err
-	}
-	httpReq.Header.Set("Content-Type", EAPRelayContentType)
-	httpReq.Header.Set("Accept", relayResponseAccept(req))
-	httpReq.Header.Set("User-Agent", userAgent(req, firstNonEmpty(req.ClientTS43, c.clientTS43())))
-	for _, cookie := range cookies {
-		httpReq.AddCookie(cookie)
-	}
-	c.runtime.logger.Debug("TS.43 EAP relay", "method", httpReq.Method, "url", httpReq.URL.String())
-	return DoRaw(ctx, t.client.runtime.httpClient, httpReq)
-}
-
-func relayResponseAccept(req ServiceEntitlementRequest) string {
-	if req.App == AppVoWiFi || req.ClientTS43 == DefaultWFCClientTS43 {
-		return firstNonEmpty(req.Accept, WFCResponseAccept)
-	}
-	return eapRelayAccept(responseAccept(req))
-}
-
-func relayPacket(data []byte) string {
-	var body eapRelayPacket
-	if err := json.Unmarshal(data, &body); err != nil {
-		return ""
-	}
-	return body.Packet
 }
 
 func (c *Client) baseRequest(device Device, authToken, tempToken string) ServiceEntitlementRequest {
@@ -478,21 +371,25 @@ func (c *Client) authRequest(device Device, token AuthToken) ServiceEntitlementR
 	return req
 }
 
-func (c *Client) temporaryRequest(device Device, token TemporaryToken) ServiceEntitlementRequest {
-	req := c.baseRequest(device, "", token.Value)
-	req.Cookies = token.Cookies
+func (c *Client) credentialRequest(device Device, credential transferCredential) ServiceEntitlementRequest {
+	if !credential.temporaryToken {
+		return c.authRequest(device, credential.auth)
+	}
+	req := c.baseRequest(device, "", credential.temporary.Value)
+	req.Cookies = credential.temporary.Cookies
 	return req
 }
 
 func (c *Client) transferRequest(device Device, credential transferCredential) ServiceEntitlementRequest {
-	if credential.temporaryToken {
-		return c.temporaryRequest(device, credential.temporary)
+	req := c.credentialRequest(device, credential)
+	if c.transfer.entitlement.EnableDelayedESIMPushNotification {
+		req.NotificationToken = c.transfer.notificationToken
 	}
-	return c.authRequest(device, credential.auth)
+	return req
 }
 
 func (c *Client) activationRequest(target Device, credential transferCredential) ServiceEntitlementRequest {
-	req := c.transferRequest(target, credential)
+	req := c.credentialRequest(target, credential)
 	// GMS cett builds a fresh activation request without the transfer app_name.
 	req.AppName = ""
 	return req
@@ -587,10 +484,10 @@ func manageSubscriptionAccepted(resp *ODSAResponse) bool {
 	}
 	switch resp.SubscriptionResult {
 	case SubscriptionResultDownloadProfile:
-		return resp.Download.ActivationCode != "" || resp.Download.SMDPFQDN != ""
+		return resp.downloadState() != StateUnknown
 	case SubscriptionResultDelayedDownload:
 		return true
-	case SubscriptionResultDone, SubscriptionResultDismiss, SubscriptionResultDeleteProfileInUse:
+	case SubscriptionResultDismiss, SubscriptionResultDeleteProfileInUse:
 		return true
 	case SubscriptionResultContinueToWebsheet:
 		return resp.Websheet.URL != ""
@@ -644,17 +541,6 @@ func authTokenFromResponse(current AuthToken, resp *ODSAResponse, cookies []stri
 	next.Value = resp.AuthenticationToken
 	next.ExpiresAt = now.Add(time.Duration(resp.AuthTokenValidity) * time.Second)
 	return next
-}
-
-func authMode(req ServiceEntitlementRequest) string {
-	switch {
-	case req.AuthenticationToken != "":
-		return "token"
-	case req.TemporaryToken != "":
-		return "temporary_token"
-	default:
-		return "eap_aka"
-	}
 }
 
 func (c transferCredential) validAt(now time.Time) bool {

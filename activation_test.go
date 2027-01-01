@@ -131,7 +131,7 @@ func TestCompleteActivationRejectsPreDownloadStates(t *testing.T) {
 			result := &Result{
 				State:          tt.state,
 				DownloadConfig: DownloadConfig{ProfileICCID: "original"},
-				session:        &transferSession{offer: alignmentOffer()},
+				session:        &transferSession{state: tt.state, offer: alignmentOffer()},
 			}
 			next, err := client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "installed"})
 			if err == nil {
@@ -173,7 +173,7 @@ func TestCompleteActivationAcceptsExternalDownloads(t *testing.T) {
 					}
 				}),
 			})
-			result := &Result{State: tt.state, session: &transferSession{offer: alignmentOffer()}}
+			result := pendingResult(tt.state, &transferSession{offer: alignmentOffer()})
 			result, err := client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "installed"})
 			if err != nil || result.State != StateDone || updates != 1 || queries != 1 || result.DownloadConfig.ProfileICCID != "installed" {
 				t.Fatalf("state=%v updates=%d queries=%d err=%v", result.State, updates, queries, err)
@@ -201,7 +201,7 @@ func TestWebsheetSelectionCannotRestartInstalledTransfer(t *testing.T) {
 			})
 			offer := alignmentOffer()
 			iccid, imei := offer.SourceDevice.ICCID, offer.SourceDevice.IMEI
-			result := &Result{State: tt.state, session: &transferSession{offer: offer, profileInstalled: true, websheetOpen: true}}
+			result := pendingResult(tt.state, &transferSession{offer: offer, profileInstalled: true, websheetOpen: true})
 			next, err := client.Continue(t.Context(), result, ContinueRequest{Websheet: &WebsheetResult{
 				Event: WebsheetEventSelectionCompleted,
 				ICCID: "another-profile",
@@ -230,7 +230,7 @@ func TestUnsupportedActivationUpdateRemainsPending(t *testing.T) {
 			return response(200, `{"ap2009":{"OperationResult":103}}`), nil
 		}),
 	})
-	result := &Result{State: StatePendingDownload, session: &transferSession{offer: alignmentOffer()}}
+	result := pendingResult(StatePendingDownload, &transferSession{offer: alignmentOffer()})
 	result, err := client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "installed"})
 	var denied *CarrierDeniedError
 	if !errors.As(err, &denied) || denied.Result.OperationResult != 103 {
@@ -266,7 +266,7 @@ func TestInstalledProfileResumesUnacceptedUpdate(t *testing.T) {
 				queries++
 				return response(200, `{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":1}}}`), nil
 			})})
-			result := &Result{State: StatePendingDownload, Event: DownloadReadyEvent{}, session: &transferSession{offer: alignmentOffer(), websheetOpen: tt.portal}}
+			result := pendingResult(StatePendingDownload, &transferSession{offer: alignmentOffer(), websheetOpen: tt.portal})
 			result, err := client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "installed"})
 			if !isHTTPStatus(err, 503) || result.State != StatePendingActivation {
 				t.Fatalf("state=%v err=%v", result.State, err)
@@ -290,13 +290,22 @@ func TestInstalledProfileAuthFailurePreservesActivation(t *testing.T) {
 	offer := alignmentOffer()
 	offer.AuthToken = AuthToken{}
 	client := newClient(Config{})
-	result := &Result{State: StatePendingDownload, Event: DownloadReadyEvent{}, session: &transferSession{offer: offer}}
+	result := pendingResult(StatePendingDownload, &transferSession{offer: offer})
 	result, err := client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "installed"})
 	if err == nil || result.State != StatePendingActivation || offer.TargetDevice.ICCID != "installed" {
 		t.Fatalf("state=%v err=%v", result.State, err)
 	}
 	if _, ok := result.Event.(ActivationPendingEvent); !ok {
 		t.Fatalf("event=%T", result.Event)
+	}
+	client.transfer.target.Channel = identityChannel{identity: Identity{IMSI: "001010000000001", ICCID: "other-profile"}}
+	client.runtime.httpClient = fakeDoer(func(*http.Request) (*http.Response, error) {
+		t.Fatal("used another target profile to refresh credentials")
+		return nil, nil
+	})
+	result, err = client.Continue(t.Context(), result, ContinueRequest{})
+	if !errors.Is(err, ErrSIMChanged) || result.State != StatePendingActivation || offer.TargetDevice.ICCID != "installed" {
+		t.Fatalf("target mismatch: state=%v iccid=%q err=%v", result.State, offer.TargetDevice.ICCID, err)
 	}
 	updates := 0
 	client.runtime.httpClient = fakeDoer(func(req *http.Request) (*http.Response, error) {
@@ -344,14 +353,54 @@ func TestActivationDoesNotApplyDownloadRetryAfter(t *testing.T) {
 			return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1}}}`), nil
 		}),
 	})
-	result := &Result{State: StatePendingDownload, session: &transferSession{offer: alignmentOffer()}}
+	result := pendingResult(StatePendingDownload, &transferSession{offer: alignmentOffer()})
 	result, err := client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "8920000000000000000"})
 	if !isHTTPStatus(err, 503) || result == nil || result.State != StatePendingActivation || queries != 1 {
 		t.Fatalf("activation result=%v error=%v queries=%d", result, err, queries)
 	}
+	result.UpdateSubscription = nil
+	result.State = StatePendingDownload
 	result, err = client.Continue(t.Context(), result, ContinueRequest{})
 	if err != nil || result.State != StateDone || !slices.Equal(operations, []Operation{OperationManage, OperationAcquireConf, OperationAcquireConf}) {
 		t.Fatalf("resumed state=%v error=%v operations=%v", result.State, err, operations)
+	}
+}
+
+func TestConcurrentContinuationIsScopedToOneTransfer(t *testing.T) {
+	active := make(chan struct{})
+	release := make(chan struct{})
+	client := newClient(Config{Entitlement: Entitlement{Server: "https://example.test"}, HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Query().Get("token") == "auth" {
+			close(active)
+			select {
+			case <-release:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		}
+		return response(200, `{"ap2009":{"PrimaryConfiguration":{"ServiceStatus":1}}}`), nil
+	})})
+	first := pendingResult(StatePendingActivation, &transferSession{offer: alignmentOffer(), updateAccepted: true})
+	finished := make(chan error, 1)
+	go func() {
+		_, err := client.Continue(t.Context(), first, ContinueRequest{})
+		finished <- err
+	}()
+	<-active
+	defer func() {
+		close(release)
+		if err := <-finished; err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := client.CompleteActivation(t.Context(), first, ActivationResult{}); !errors.Is(err, ErrTransferBusy) {
+		t.Fatalf("overlapping call = %v, want ErrTransferBusy", err)
+	}
+	other := alignmentOffer()
+	other.AuthToken.Value = "other"
+	second, err := client.Continue(t.Context(), pendingResult(StatePendingActivation, &transferSession{offer: other, updateAccepted: true}), ContinueRequest{})
+	if err != nil || second.State != StateDone {
+		t.Fatalf("independent transfer = %+v, %v", second, err)
 	}
 }
 
@@ -458,6 +507,7 @@ func TestCompleteActivationPollsConfigurationAfterUpdateSubscription(t *testing.
 	result := &Result{
 		State: StatePendingDownload,
 		session: &transferSession{
+			state: StatePendingDownload,
 			offer: &transferOffer{
 				SourceIdentity: sourceIdentity,
 				SourceDevice:   Device{IMEI: "111111111111111", ICCID: "8910000000000000000"},

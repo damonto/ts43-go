@@ -27,23 +27,47 @@ type ODSAResponse struct {
 	AuthenticationToken   string
 	AuthTokenValidity     int
 	Download              DownloadConfig
-	Message               Message
-	Websheet              Websheet
-	Raw                   []byte
-	cookies               []string
+	// SMDPAddresses lists the carrier's SM-DP+ candidates in preference order.
+	// Download.SMDPFQDN is the first candidate.
+	SMDPAddresses          []string
+	DownloadWebsheet       Websheet
+	Message                Message
+	Websheet               Websheet
+	Raw                    []byte
+	cookies                []string
+	operationResultPresent bool
+	downloadInfoPresent    bool
 }
+
+type odsaResponseKind uint8
+
+const (
+	genericODSAResponse odsaResponseKind = iota
+	transferSubscriptionResponse
+	downloadConfigurationResponse
+	activationConfigurationResponse
+	basicOperationResponse
+)
 
 // UnmarshalBinary decodes an XML or JSON response. A successful decode replaces
 // the previous response; on error the receiver remains unchanged.
 func (r *ODSAResponse) UnmarshalBinary(data []byte) error {
-	var next ODSAResponse
+	return r.decode(data, genericODSAResponse)
+}
+
+func (r *ODSAResponse) decode(data []byte, kind odsaResponseKind) error {
+	var doc odsaPayload
 	var err error
 	if json.Valid(data) {
-		err = next.unmarshalJSON(data)
+		err = json.Unmarshal(data, &doc)
 	} else {
-		err = next.unmarshalXML(data)
+		err = doc.decodeXML(data)
 	}
 	if err != nil {
+		return err
+	}
+	var next ODSAResponse
+	if err := next.apply(doc, kind); err != nil {
 		return err
 	}
 	next.Raw = append(r.Raw[:0], data...)
@@ -51,28 +75,19 @@ func (r *ODSAResponse) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
-func (r *ODSAResponse) unmarshalJSON(data []byte) error {
-	var doc odsaPayload
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return err
-	}
-	return r.apply(doc)
-}
-
-func (r *ODSAResponse) unmarshalXML(data []byte) error {
-	var doc odsaPayload
-	if err := xml.Unmarshal(data, &doc); err != nil {
+func (p *odsaPayload) decodeXML(data []byte) error {
+	if err := xml.Unmarshal(data, p); err != nil {
 		// Pixel normalizes bare ampersands in carrier XML before parsing.
 		escaped, ok := escapeBareXMLAmpersands(data)
 		if !ok {
 			return err
 		}
-		doc = odsaPayload{}
-		if retryErr := xml.Unmarshal(escaped, &doc); retryErr != nil {
+		*p = odsaPayload{}
+		if retryErr := xml.Unmarshal(escaped, p); retryErr != nil {
 			return err
 		}
 	}
-	return r.apply(doc)
+	return nil
 }
 
 type odsaPayload struct {
@@ -464,7 +479,9 @@ type downloadFields struct {
 	ProfileActivationCode stringField `json:"ProfileActivationCode"`
 	ProfileSMDPAddress    stringField `json:"ProfileSmdpAddress"`
 	ProfileICCID          stringField `json:"ProfileIccid"`
-	SubscriptionService   stringField `json:"SubscriptionServiceURL"`
+	ServiceURL            stringField `json:"SubscriptionServiceURL"`
+	ServiceUserData       stringField `json:"SubscriptionServiceUserData"`
+	ServiceContentsType   stringField `json:"SubscriptionServiceContentsType"`
 	MatchingID            stringField `json:"MatchingID"`
 }
 
@@ -505,7 +522,11 @@ func (f *downloadFields) set(name, value string) {
 	case "ProfileIccid":
 		f.ProfileICCID = stringField(value)
 	case "SubscriptionServiceURL":
-		f.SubscriptionService = stringField(value)
+		f.ServiceURL = stringField(value)
+	case "SubscriptionServiceUserData":
+		f.ServiceUserData = stringField(value)
+	case "SubscriptionServiceContentsType":
+		f.ServiceContentsType = stringField(value)
 	case "MatchingID":
 		f.MatchingID = stringField(value)
 	}
@@ -648,7 +669,7 @@ func characteristicType(start xml.StartElement) string {
 	return ""
 }
 
-func (r *ODSAResponse) apply(doc odsaPayload) error {
+func (r *ODSAResponse) apply(doc odsaPayload, kind odsaResponseKind) error {
 	app := doc.Root
 	if doc.Application != nil {
 		app = *doc.Application
@@ -659,14 +680,6 @@ func (r *ODSAResponse) apply(doc odsaPayload) error {
 	} else if app.PrimaryConfigurations != nil && app.PrimaryConfigurations.first != nil {
 		primary = *app.PrimaryConfigurations.first
 	}
-	var download downloadFields
-	switch {
-	case app.Download != nil:
-		download = *app.Download
-	case primary.Download != nil:
-		download = *primary.Download
-	}
-	r.Download = DownloadConfig{}
 	var message messageFields
 	switch {
 	case app.Message != nil:
@@ -682,6 +695,7 @@ func (r *ODSAResponse) apply(doc odsaPayload) error {
 	if err := r.OperationResult.UnmarshalText([]byte(app.OperationResult)); err != nil {
 		return err
 	}
+	r.operationResultPresent = strings.TrimSpace(app.OperationResult.String()) != ""
 	if err := r.PrimaryAppEligibility.UnmarshalText([]byte(app.PrimaryAppEligibility)); err != nil {
 		return err
 	}
@@ -693,7 +707,7 @@ func (r *ODSAResponse) apply(doc odsaPayload) error {
 	}
 	pollingInterval := primary.PollingInterval.String()
 	pollingIntervalUnit := primary.PollingIntervalUnit.String()
-	if strings.TrimSpace(pollingInterval) == "" {
+	if kind != downloadConfigurationResponse && kind != activationConfigurationResponse && strings.TrimSpace(pollingInterval) == "" {
 		pollingInterval = app.PollingInterval.String()
 		pollingIntervalUnit = app.PollingIntervalUnit.String()
 	}
@@ -731,14 +745,63 @@ func (r *ODSAResponse) apply(doc odsaPayload) error {
 			ContentsType: app.SubscriptionServiceContentsType.String(),
 		}
 	}
-	r.Download.ActivationCode = activationCodeField(download.ProfileActivationCode.String())
-	smdp := download.ProfileSMDPAddress.String()
-	if smdp == "" {
-		smdp = download.SubscriptionService.String()
+	var download *downloadFields
+	switch kind {
+	case genericODSAResponse:
+		download = app.Download
+		if download == nil {
+			download = primary.Download
+		}
+	case transferSubscriptionResponse:
+		if r.OperationResult == OperationResultSuccess && r.SubscriptionResult == SubscriptionResultDownloadProfile {
+			download = app.Download
+		}
+	case downloadConfigurationResponse:
+		if r.OperationResult == OperationResultSuccess && (r.ServiceStatus == ServiceStatusActivated || r.ServiceStatus == ServiceStatusDeactivated) {
+			download = primary.Download
+		}
 	}
-	r.Download.SMDPFQDN = smdpFQDN(smdp)
-	r.Download.ProfileICCID = firstNonEmpty(download.ProfileICCID.String(), primary.ICCID.String())
+	if download != nil {
+		r.downloadInfoPresent = true
+		if err := r.readDownload(download); err != nil {
+			return err
+		}
+	}
+	if kind == genericODSAResponse && r.Download.ProfileICCID == "" {
+		r.Download.ProfileICCID = primary.ICCID.String()
+	}
+	return nil
+}
+
+func (r *ODSAResponse) readDownload(download *downloadFields) error {
+	code, err := activationCodeField(download.ProfileActivationCode.String())
+	if err != nil {
+		return fmt.Errorf("decode ProfileActivationCode: %w", err)
+	}
+	r.Download.ActivationCode = code
+	r.Download.ProfileICCID = download.ProfileICCID.String()
 	r.Download.MatchingID = download.MatchingID.String()
+	r.SMDPAddresses = splitList(download.ProfileSMDPAddress.String())
+	for index, address := range r.SMDPAddresses {
+		if parsed, err := url.Parse(address); err == nil && parsed.Host != "" {
+			r.SMDPAddresses[index] = parsed.Host
+		}
+	}
+	if len(r.SMDPAddresses) > 0 {
+		r.Download.SMDPFQDN = r.SMDPAddresses[0]
+	}
+	r.DownloadWebsheet = Websheet{
+		URL:          download.ServiceURL.String(),
+		UserData:     download.ServiceUserData.String(),
+		ContentsType: download.ServiceContentsType.String(),
+	}
+	if r.downloadState() == StatePendingWebsheet {
+		var data encodedText
+		if err := data.UnmarshalText([]byte(download.ServiceUserData)); err != nil {
+			return fmt.Errorf("decode download portal user data: %w", err)
+		}
+		r.DownloadWebsheet.UserData = string(data)
+	}
 	return nil
 }
 
@@ -785,7 +848,7 @@ func (s encodedText) MarshalText() ([]byte, error) {
 func (s *encodedText) UnmarshalText(text []byte) error {
 	value := string(text)
 	if encoded, ok := strings.CutPrefix(value, "encodedValue="); ok {
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		decoded, err := decodeCarrierBase64(encoded)
 		if err != nil {
 			return fmt.Errorf("decode encoded text: %w", err)
 		}
@@ -804,40 +867,25 @@ func encodedPrefixedField(value string) string {
 	return string(text)
 }
 
-func encodedDownloadField(value string) string {
-	value = strings.TrimSpace(value)
-	value = strings.TrimPrefix(value, "encodedValue=")
+func activationCodeField(value string) (string, error) {
 	if value == "" {
-		return ""
+		return "", nil
 	}
-	data, err := base64.StdEncoding.DecodeString(value)
+	data, err := decodeCarrierBase64(value)
 	if err != nil {
-		return value
+		return "", err
 	}
-	return string(data)
+	return "LPA:" + strings.TrimPrefix(string(data), "LPA:"), nil
 }
 
-func activationCodeField(value string) string {
-	value = encodedDownloadField(value)
-	if value == "" {
-		return ""
+func decodeCarrierBase64(value string) ([]byte, error) {
+	if index := strings.IndexAny(value, "\r\n"); index >= 0 {
+		return nil, base64.CorruptInputError(index)
 	}
-	if strings.HasPrefix(value, "LPA:") {
-		return value
+	if strings.HasSuffix(value, "=") {
+		return base64.StdEncoding.DecodeString(value)
 	}
-	return "LPA:" + value
-}
-
-func smdpFQDN(value string) string {
-	values := splitList(encodedDownloadField(value))
-	if len(values) == 0 {
-		return ""
-	}
-	fqdn := values[0]
-	if u, err := url.Parse(fqdn); err == nil && u.Host != "" {
-		return u.Host
-	}
-	return fqdn
+	return base64.RawStdEncoding.DecodeString(value)
 }
 
 type operationList []Operation

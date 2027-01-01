@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 )
 
 var (
-	errPollingNotTriggered = errors.New("polling not triggered")
 	errDownloadInfoMissing = errors.New("download info is missing")
+	// ErrTransferBusy means another call is already continuing this transfer.
+	ErrTransferBusy = errors.New("transfer continuation is in progress")
 	// ErrSMDPTransferRequiresLPA reports that transfer type 8 cannot be
 	// completed through TS.43 alone.
 	ErrSMDPTransferRequiresLPA = errors.New("SMDP reusable activation code transfer requires LPA metadata lookup and source profile deletion")
@@ -21,28 +23,33 @@ func (c *Client) Transfer(ctx context.Context) (*Result, error) {
 	if c.transfer.source.Channel == nil {
 		return nil, errors.New("source channel is required")
 	}
-	identity, err := c.transfer.source.Channel.Identity(ctx)
+	current, err := c.transfer.source.Channel.Identity(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read source SIM identity: %w", err)
 	}
-	if identity == nil {
+	if current == nil {
 		return nil, errors.New("source SIM identity is missing")
 	}
-	if err := c.discoverEntitlement(*identity); err != nil {
+	identity := *current
+	source := c.transfer.source.Device
+	if source.ICCID != "" && identity.ICCID != "" && source.ICCID != identity.ICCID {
+		return nil, ErrSIMChanged
+	}
+	source.ICCID = firstNonEmpty(identity.ICCID, source.ICCID)
+	c, err = c.forIdentity(identity)
+	if err != nil {
 		return nil, err
 	}
 	if c.transfer.entitlement.TransferType == TransferTypeReusableActivationCodeSMDP {
 		return nil, ErrSMDPTransferRequiresLPA
 	}
-	source := c.transfer.source.Device
-	source.ICCID = firstNonEmpty(source.ICCID, identity.ICCID)
 	target := c.transfer.target.Device
-	tokens, err := c.fetchTransferToken(ctx, *identity, source, target)
+	tokens, err := c.fetchTransferToken(ctx, identity, source, target)
 	if err != nil {
 		return nil, err
 	}
 	offer := &transferOffer{
-		SourceIdentity: *identity,
+		SourceIdentity: identity,
 		SourceDevice:   source,
 		TargetDevice:   target,
 		AuthToken:      tokens.Auth,
@@ -51,27 +58,23 @@ func (c *Client) Transfer(ctx context.Context) (*Result, error) {
 	return c.activate(ctx, offer, UserInputResult{Button: MessageButtonUnknown})
 }
 
-func (c *Client) discoverEntitlement(identity Identity) error {
+func (c *Client) forIdentity(identity Identity) (*Client, error) {
 	if c.transfer.entitlement.Server != "" {
-		return nil
+		return c, nil
 	}
 	requested := c.transfer.entitlement
 	discovered, err := c.transfer.entitlements.Discover(identity, requested.SourceSIMType)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	c.applyDiscoveredEntitlement(discovered)
-	return nil
-}
-
-func (c *Client) applyDiscoveredEntitlement(discovered Entitlement) {
-	requested := c.transfer.entitlement
 	discovered.SourceSIMType = requested.SourceSIMType
+	discovered.DisableMultiIMEISharing = requested.DisableMultiIMEISharing
 	if c.runtime.explicitTimeout || discovered.Timeout == 0 {
 		discovered.Timeout = requested.Timeout
 	}
 	if c.runtime.explicitRetryLimit {
 		discovered.AutoRetry511Limit = requested.AutoRetry511Limit
+		discovered.AutoRetry511LimitSet = requested.AutoRetry511LimitSet
 	}
 	if discovered.PollInterval <= 0 {
 		discovered.PollInterval = requested.PollInterval
@@ -79,19 +82,28 @@ func (c *Client) applyDiscoveredEntitlement(discovered Entitlement) {
 	if discovered.PollTimeout <= 0 {
 		discovered.PollTimeout = requested.PollTimeout
 	}
-	c.transfer.entitlement = discovered
-	if c.runtime.defaultHTTPClient {
-		c.runtime.httpClient = NewHTTPClient(c.runtime.logger, discovered.Timeout)
+	resolved := *c
+	resolved.transfer.entitlement = discovered
+	if c.runtime.defaultTransport != nil {
+		resolved.runtime.httpClient = &http.Client{
+			Transport: c.runtime.defaultTransport,
+			Timeout:   discovered.Timeout,
+		}
 	}
+	return &resolved, nil
 }
 
 func (c *Client) Continue(ctx context.Context, result *Result, req ContinueRequest) (*Result, error) {
-	if result == nil {
-		return nil, errors.New("result is required")
-	}
-	session, err := requireTransferSession(result)
+	session, err := result.lockSession(ctx)
 	if err != nil {
 		return result, err
+	}
+	defer session.mu.Unlock()
+	if session.client != nil {
+		c = session.client
+	}
+	if result.State == StateDone || result.State == StateDismissed {
+		return result, nil
 	}
 	if req.Websheet != nil && session.websheetOpen {
 		return c.handleWebsheetResult(ctx, result, *req.Websheet)
@@ -104,12 +116,12 @@ func (c *Client) Continue(ctx context.Context, result *Result, req ContinueReque
 		if req.UserInput.Button == MessageButtonUnknown {
 			return result, errors.New("user input button is required")
 		}
-		next, err := c.activate(ctx, session.offer, *req.UserInput)
+		next, err := c.submitTransfer(ctx, result, *req.UserInput)
 		var denied *CarrierDeniedError
 		if errors.As(err, &denied) && denied.Operation == OperationManage && denied.Result != nil && denied.Result.OperationResult == OperationResultInvalidMessageResponse {
 			result.ManageSubscription = denied.Result
 			if denied.Result.Message.Text != "" {
-				result.Event = UserInputEvent{Message: denied.Result.Message}
+				result.setState(StatePendingUserInput, UserInputEvent{Message: denied.Result.Message})
 			}
 			c.emit(result.Event)
 			return result, nil
@@ -137,7 +149,7 @@ func (c *Client) Continue(ctx context.Context, result *Result, req ContinueReque
 		if c.transfer.entitlement.TransferType != TransferTypeTemporaryTokenVariant11 {
 			return c.continueConfiguration(ctx, result)
 		}
-		return c.activate(ctx, session.offer, UserInputResult{Button: MessageButtonUnknown})
+		return c.submitTransfer(ctx, result, UserInputResult{Button: MessageButtonUnknown})
 	default:
 		return result, fmt.Errorf("state %d cannot continue", result.State)
 	}
@@ -147,12 +159,13 @@ func (c *Client) Continue(ctx context.Context, result *Result, req ContinueReque
 // any remaining carrier activation. It can also resume pending activation. Retain
 // the returned result alongside an error to resume this phase.
 func (c *Client) CompleteActivation(ctx context.Context, result *Result, activation ActivationResult) (*Result, error) {
-	if result == nil {
-		return nil, errors.New("result is required")
-	}
-	session, err := requireTransferSession(result)
+	session, err := result.lockSession(ctx)
 	if err != nil {
 		return result, err
+	}
+	defer session.mu.Unlock()
+	if session.client != nil {
+		c = session.client
 	}
 	switch result.State {
 	case StateDone, StateDismissed:
@@ -160,9 +173,7 @@ func (c *Client) CompleteActivation(ctx context.Context, result *Result, activat
 	case StatePendingDownload, StatePendingSMDSDiscovery:
 		// The caller owns installation for these download events.
 	case StatePendingActivation:
-		if subscriptionUpdateAccepted(result.UpdateSubscription) {
-			return c.resumeActivation(ctx, result)
-		}
+		return c.resumeActivation(ctx, result)
 	case StatePendingConfiguration:
 		return result, errors.New("download configuration is still pending")
 	default:
@@ -170,6 +181,7 @@ func (c *Client) CompleteActivation(ctx context.Context, result *Result, activat
 	}
 	session.profileInstalled = true
 	offer := session.offer
+	offer.installedICCID = activation.ICCID
 	if iccid := firstNonEmpty(activation.ICCID, result.DownloadConfig.ProfileICCID); iccid != "" {
 		offer.TargetDevice.ICCID = iccid
 		result.DownloadConfig.ProfileICCID = iccid
@@ -177,8 +189,7 @@ func (c *Client) CompleteActivation(ctx context.Context, result *Result, activat
 	return c.resumeActivation(ctx, result)
 }
 
-// reportActivation submits the post-installation update. An accepted update is
-// retained on the result so later continuation only polls its configuration.
+// reportActivation submits the post-installation update.
 func (c *Client) reportActivation(ctx context.Context, result *Result, offer *transferOffer) error {
 	auth, err := c.activationAuth(ctx, offer)
 	if err != nil {
@@ -191,6 +202,7 @@ func (c *Client) reportActivation(ctx context.Context, result *Result, offer *tr
 			if err != nil {
 				return err
 			}
+			result.session.updateAccepted = true
 			c.updateTransferCredential(offer, update, auth.credential)
 			return nil
 		}
@@ -203,30 +215,24 @@ func (c *Client) reportActivation(ctx context.Context, result *Result, offer *tr
 }
 
 func (c *Client) resumeActivation(ctx context.Context, result *Result) (*Result, error) {
-	session, err := requireTransferSession(result)
-	if err != nil {
-		return result, err
-	}
+	session := result.session
 	if session.profileInstalled && session.downloadActivated {
 		// GMS marks direct downloads and ServiceStatus=1 as already activated.
 		// Installation still has to finish, but no activation request is needed.
-		result.State = StateDone
-		result.Event = DoneEvent{}
+		result.setState(StateDone, DoneEvent{})
 		c.emit(result.Event)
 		return result, nil
 	}
 	offer := session.offer
 	// Installation is complete even if authentication or reporting fails.
 	// Retrying this phase must never offer another download.
-	result.State = StatePendingActivation
-	result.Event = ActivationPendingEvent{ICCID: offer.TargetDevice.ICCID}
-	if !subscriptionUpdateAccepted(result.UpdateSubscription) {
+	result.setState(StatePendingActivation, ActivationPendingEvent{ICCID: offer.TargetDevice.ICCID})
+	if !session.updateAccepted {
 		if err := c.reportActivation(ctx, result, offer); err != nil {
 			return result, err
 		}
 	}
-	update := result.UpdateSubscription
-	result.Event = ActivationPendingEvent{ICCID: offer.TargetDevice.ICCID, SubscriptionResult: update.SubscriptionResult}
+	result.setState(StatePendingActivation, ActivationPendingEvent{ICCID: offer.TargetDevice.ICCID, SubscriptionResult: SubscriptionResultDone})
 	auth, err := c.activationAuth(ctx, offer)
 	if err != nil {
 		return result, err
@@ -241,8 +247,7 @@ func (c *Client) resumeActivation(ctx context.Context, result *Result) (*Result,
 	if err != nil {
 		return result, err
 	}
-	result.State = StateDone
-	result.Event = DoneEvent{}
+	result.setState(StateDone, DoneEvent{})
 	c.emit(result.Event)
 	return result, nil
 }
@@ -254,7 +259,7 @@ func (c *Client) fetchTransferToken(ctx context.Context, identity Identity, sour
 func (c *Client) fetchTransferTokenWithChannel(ctx context.Context, channel Channel, identity Identity, source, target Device) (TransferTokenResult, error) {
 	for attempt := 0; ; attempt++ {
 		tokens, err := c.fetchTransferTokenOnce(ctx, channel, identity, source, target)
-		if isHTTPStatus(err, 511) && attempt < c.transfer.entitlement.AutoRetry511Limit {
+		if isHTTPStatus(err, http.StatusNetworkAuthenticationRequired) && attempt < c.transfer.entitlement.AutoRetry511Limit {
 			continue
 		}
 		if err != nil {
@@ -277,24 +282,30 @@ func (c *Client) fetchTransferTokenOnce(ctx context.Context, channel Channel, id
 }
 
 func (c *Client) activate(ctx context.Context, offer *transferOffer, answer UserInputResult) (*Result, error) {
+	result := &Result{session: &transferSession{client: c, offer: offer}}
+	return c.submitTransfer(ctx, result, answer)
+}
+
+func (c *Client) submitTransfer(ctx context.Context, result *Result, answer UserInputResult) (*Result, error) {
+	offer := result.session.offer
 	credential, err := c.transferCredential(ctx, offer)
 	if err != nil {
-		return &Result{session: &transferSession{offer: offer}}, err
+		return result, err
 	}
 	var manage *ODSAResponse
 	for manageAttempt := 0; ; manageAttempt++ {
 		manage, err = c.manageSubscription(ctx, offer.SourceIdentity, offer.SourceDevice, offer.TargetDevice, credential, answer)
+		result.ManageSubscription = manage
 		if credential.rejectedBy(err) && manageAttempt < c.transfer.entitlement.AutoRetry511Limit {
 			nextCredential, refreshErr := c.refreshTransferCredential(ctx, offer)
 			if refreshErr != nil {
-				return &Result{ManageSubscription: manage, session: &transferSession{offer: offer}}, refreshErr
+				return result, refreshErr
 			}
 			credential = nextCredential
 			continue
 		}
 		break
 	}
-	result := &Result{ManageSubscription: manage, session: &transferSession{offer: offer}}
 	if manage != nil {
 		// A carrier can rotate credentials even when it rejects user input.
 		c.updateTransferCredential(offer, manage, credential)
@@ -302,59 +313,33 @@ func (c *Client) activate(ctx context.Context, offer *transferOffer, answer User
 	if err != nil {
 		return result, err
 	}
-	if sourceProfileDeletionRequired(manage) {
+	switch manage.SubscriptionResult {
+	case SubscriptionResultDeleteProfileInUse:
 		result.session.sourceProfileICCID = firstNonEmpty(offer.SourceDevice.ICCID, offer.SourceIdentity.ICCID)
-		result.State = StatePendingSourceProfileDeletion
-		result.Event = SourceProfileDeletionEvent{ICCID: result.session.sourceProfileICCID}
-		c.emit(result.Event)
-		return result, nil
+		result.setState(StatePendingSourceProfileDeletion, SourceProfileDeletionEvent{ICCID: result.session.sourceProfileICCID})
+	case SubscriptionResultRequiresUserInput:
+		result.setState(StatePendingUserInput, UserInputEvent{Message: manage.Message})
+	case SubscriptionResultContinueToWebsheet:
+		return c.openWebsheet(result, manage.Websheet, ServiceStatusUnknown)
+	case SubscriptionResultDownloadProfile:
+		return c.applyDownloadResponse(result, manage, ServiceStatusActivated)
+	case SubscriptionResultDismiss:
+		result.setState(StateDismissed, DismissEvent{SubscriptionResult: manage.SubscriptionResult})
+	case SubscriptionResultDelayedDownload:
+		if !c.transfer.entitlement.UseSMDSDelayedDownload {
+			return c.continueConfiguration(ctx, result)
+		}
+		result.setState(StatePendingSMDSDiscovery, smdsDiscoveryEvent(offer, manage.SubscriptionResult))
+	default:
+		return result, &CarrierDeniedError{Operation: OperationManage, Result: manage}
 	}
-	if userInputRequired(manage) {
-		result.State = StatePendingUserInput
-		result.Event = UserInputEvent{Message: manage.Message}
-		c.emit(result.Event)
-		return result, nil
-	}
-	if websheetRequired(manage) {
-		result.session.websheetOpen = true
-		result.State = StatePendingWebsheet
-		result.Event = WebsheetEvent{Websheet: manage.Websheet}
-		c.emit(result.Event)
-		return result, nil
-	}
-	if downloadProfileReady(manage) {
-		// GMS marks SubscriptionResult=2 downloads as already activated.
-		return c.applyDownloadConfiguration(result, manage.Download, ServiceStatusActivated)
-	}
-	if subscriptionDone(manage) {
-		result.State = StateDone
-		result.Event = DoneEvent{}
-		c.emit(result.Event)
-		return result, nil
-	}
-	if subscriptionDismissed(manage) {
-		result.State = StateDismissed
-		result.Event = DismissEvent{SubscriptionResult: manage.SubscriptionResult}
-		c.emit(result.Event)
-		return result, nil
-	}
-	if delayedDownloadRequired(manage) && c.transfer.entitlement.UseSMDSDelayedDownload {
-		result.State = StatePendingSMDSDiscovery
-		result.Event = smdsDiscoveryEvent(offer, manage.SubscriptionResult)
-		c.emit(result.Event)
-		return result, nil
-	}
-	return c.continueConfiguration(ctx, result)
+	c.emit(result.Event)
+	return result, nil
 }
 
 func (c *Client) continueConfiguration(ctx context.Context, result *Result) (*Result, error) {
-	session, err := requireTransferSession(result)
-	if err != nil {
-		return result, err
-	}
-	offer := session.offer
-	result.State = StatePendingConfiguration
-	result.Event = ConfigurationPendingEvent{ICCID: offer.TargetDevice.ICCID}
+	offer := result.session.offer
+	result.setState(StatePendingConfiguration, ConfigurationPendingEvent{ICCID: offer.TargetDevice.ICCID})
 	credential, err := c.transferCredential(ctx, offer)
 	if err != nil {
 		return result, err
@@ -368,78 +353,7 @@ func (c *Client) continueConfiguration(ctx context.Context, result *Result) (*Re
 	if err != nil {
 		return result, err
 	}
-	return c.applyDownloadConfiguration(result, configuration.Download, configuration.ServiceStatus)
-}
-
-func (c *Client) pollConfiguration(ctx context.Context, offer *transferOffer, credential transferCredential) (*ODSAResponse, error) {
-	deadline := c.now().Add(c.transfer.entitlement.PollTimeout)
-	retries := 0
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if !c.now().Before(deadline) {
-			return nil, errors.New("acquire configuration timeout")
-		}
-		resp, err := c.acquireConfiguration(ctx, offer.SourceIdentity, offer.SourceDevice, offer.TargetDevice, credential)
-		if credential.rejectedBy(err) && retries < c.transfer.entitlement.AutoRetry511Limit {
-			retries++
-			nextCredential, refreshErr := c.refreshTransferCredential(ctx, offer)
-			if refreshErr != nil {
-				return resp, refreshErr
-			}
-			credential = nextCredential
-			continue
-		}
-		if delay, ok := configurationRetryDelay(c.transfer.entitlement, err); ok {
-			// Keep server delays within this polling attempt's timeout. The result
-			// remains resumable if waiting is canceled or the deadline is reached.
-			remaining := deadline.Sub(c.now())
-			if remaining <= 0 {
-				return resp, errors.New("acquire configuration timeout")
-			}
-			if err := c.sleep(ctx, min(delay, remaining)); err != nil {
-				return resp, err
-			}
-			continue
-		}
-		if err != nil {
-			return resp, err
-		}
-		credential = c.updateTransferCredential(offer, resp, credential)
-		ready, err := c.waitForDownloadConfiguration(ctx, resp)
-		if ready || err != nil {
-			return resp, err
-		}
-	}
-}
-
-func (c *Client) pollActivationConfiguration(ctx context.Context, offer *transferOffer, auth activationAuth) (*ODSAResponse, error) {
-	deadline := c.now().Add(c.transfer.entitlement.PollTimeout)
-	retries := 0
-	for {
-		if !c.now().Before(deadline) {
-			return nil, errors.New("activation configuration timeout")
-		}
-		resp, err := c.acquireActivationConfigurationOnChannel(ctx, auth.channel, auth.identity, offer.TargetDevice, auth.credential)
-		if auth.credential.rejectedBy(err) && retries < c.transfer.entitlement.AutoRetry511Limit {
-			retries++
-			nextAuth, refreshErr := c.refreshActivationAuth(ctx, offer)
-			if refreshErr != nil {
-				return resp, refreshErr
-			}
-			auth = nextAuth
-			continue
-		}
-		if err != nil {
-			return resp, err
-		}
-		auth.credential = c.updateTransferCredential(offer, resp, auth.credential)
-		ready, err := c.waitForConfiguration(ctx, resp)
-		if ready || err != nil {
-			return resp, err
-		}
-	}
+	return c.applyDownloadResponse(result, configuration, configuration.ServiceStatus)
 }
 
 func (c *Client) refreshTransferCredential(ctx context.Context, offer *transferOffer) (transferCredential, error) {
@@ -452,7 +366,7 @@ func (c *Client) refreshTransferCredential(ctx context.Context, offer *transferO
 			offer.TemporaryToken = tokens.Temporary
 			return temporaryCredential(tokens.Temporary), nil
 		}
-		if !isHTTPStatus(err, 511) || c.transfer.entitlement.AutoRetry511Limit <= 0 {
+		if !isHTTPStatus(err, http.StatusNetworkAuthenticationRequired) || c.transfer.entitlement.AutoRetry511Limit <= 0 {
 			return transferCredential{}, err
 		}
 	}
@@ -484,28 +398,40 @@ func (c *Client) activationAuth(ctx context.Context, offer *transferOffer) (acti
 }
 
 func (c *Client) refreshActivationAuth(ctx context.Context, offer *transferOffer) (activationAuth, error) {
+	if c.usesTemporaryToken() {
+		offer.TemporaryToken = TemporaryToken{}
+	} else {
+		offer.AuthToken = AuthToken{}
+	}
 	channel := c.transfer.target.Channel
 	if channel == nil {
 		return activationAuth{}, errors.New("target channel is required to refresh activation credential")
 	}
-	identity, err := channel.Identity(ctx)
+	current, err := channel.Identity(ctx)
 	if err != nil {
 		return activationAuth{}, fmt.Errorf("read target subscription identity: %w", err)
 	}
-	if identity == nil {
+	if current == nil {
 		return activationAuth{}, errors.New("target subscription identity is missing")
+	}
+	identity := *current
+	if offer.installedICCID != "" && identity.ICCID != "" && identity.ICCID != offer.installedICCID {
+		return activationAuth{}, ErrSIMChanged
+	}
+	if offer.activationIdentity != nil && !offer.activationIdentity.sameSubscription(identity) {
+		return activationAuth{}, ErrSIMChanged
 	}
 	target := offer.TargetDevice
 	target.ICCID = firstNonEmpty(identity.ICCID, target.ICCID)
 	offer.TargetDevice.ICCID = target.ICCID
-	tokens, err := c.fetchTransferTokenWithChannel(ctx, channel, *identity, target, target)
+	tokens, err := c.fetchTransferTokenWithChannel(ctx, channel, identity, target, target)
 	if err != nil {
 		return activationAuth{}, fmt.Errorf("refresh activation credential: %w", err)
 	}
 	offer.AuthToken = tokens.Auth
 	offer.TemporaryToken = tokens.Temporary
-	offer.activationIdentity = identity
-	return activationAuth{identity: *identity, channel: channel, credential: c.transferCredentialFromTokens(tokens)}, nil
+	offer.activationIdentity = &identity
+	return activationAuth{identity: identity, channel: channel, credential: c.transferCredentialFromTokens(tokens)}, nil
 }
 
 func (c *Client) transferTokens(ctx context.Context, channel Channel, identity Identity, source Device, auth AuthToken) (TransferTokenResult, error) {
@@ -531,8 +457,8 @@ func (c *Client) transferCredentialFromTokens(tokens TransferTokenResult) transf
 }
 
 func (c *Client) updateTransferCredential(offer *transferOffer, resp *ODSAResponse, credential transferCredential) transferCredential {
-	offer.AuthToken = authTokenFromResponse(offer.AuthToken, resp, resp.cookies, c.now())
 	if credential.temporaryToken {
+		offer.AuthToken = authTokenFromResponse(offer.AuthToken, resp, resp.cookies, c.now())
 		next := credential.temporary
 		next.Cookies = resp.cookies
 		offer.TemporaryToken = next
@@ -543,36 +469,34 @@ func (c *Client) updateTransferCredential(offer *transferOffer, resp *ODSARespon
 	return authCredential(next)
 }
 
-func sourceProfileDeletionRequired(resp *ODSAResponse) bool {
-	return resp.OperationResult == OperationResultSuccess && resp.SubscriptionResult == SubscriptionResultDeleteProfileInUse
-}
-
-func userInputRequired(resp *ODSAResponse) bool {
-	return resp.OperationResult == OperationResultSuccess && resp.SubscriptionResult == SubscriptionResultRequiresUserInput
-}
-
-func websheetRequired(resp *ODSAResponse) bool {
-	return resp.OperationResult == OperationResultSuccess && resp.SubscriptionResult == SubscriptionResultContinueToWebsheet
-}
-
-func downloadProfileReady(resp *ODSAResponse) bool {
-	if resp.OperationResult != OperationResultSuccess || resp.SubscriptionResult != SubscriptionResultDownloadProfile {
-		return false
+func (resp *ODSAResponse) downloadState() State {
+	switch {
+	case resp.Download.ActivationCode != "", resp.Download.SMDPFQDN != "" && resp.Download.ProfileICCID != "":
+		return StatePendingDownload
+	case resp.DownloadWebsheet.URL != "":
+		return StatePendingWebsheet
+	default:
+		return StateUnknown
 	}
-	return resp.Download.ActivationCode != "" || resp.Download.SMDPFQDN != ""
 }
 
-func subscriptionDone(resp *ODSAResponse) bool {
-	return resp.OperationResult == OperationResultSuccess && resp.SubscriptionResult == SubscriptionResultDone
+func (c *Client) openWebsheet(result *Result, sheet Websheet, status ServiceStatus) (*Result, error) {
+	result.session.websheetOpen = true
+	result.session.websheetDownloadStatus = status
+	result.setState(StatePendingWebsheet, WebsheetEvent{Websheet: sheet})
+	c.emit(result.Event)
+	return result, nil
 }
 
-func subscriptionDismissed(resp *ODSAResponse) bool {
-	return resp.OperationResult == OperationResultSuccess && resp.SubscriptionResult == SubscriptionResultDismiss
-}
-
-func delayedDownloadRequired(resp *ODSAResponse) bool {
-	return resp.OperationResult == OperationResultSuccess &&
-		resp.SubscriptionResult == SubscriptionResultDelayedDownload
+func (c *Client) applyDownloadResponse(result *Result, resp *ODSAResponse, status ServiceStatus) (*Result, error) {
+	switch resp.downloadState() {
+	case StatePendingDownload:
+		return c.applyDownloadConfiguration(result, resp.Download, status)
+	case StatePendingWebsheet:
+		return c.openWebsheet(result, resp.DownloadWebsheet, status)
+	default:
+		return result, errDownloadInfoMissing
+	}
 }
 
 func smdsDiscoveryEvent(offer *transferOffer, subscriptionResult SubscriptionResult) SMDSDiscoveryEvent {
@@ -585,51 +509,36 @@ func smdsDiscoveryEvent(offer *transferOffer, subscriptionResult SubscriptionRes
 }
 
 func (c *Client) applyDownloadConfiguration(result *Result, cfg DownloadConfig, status ServiceStatus) (*Result, error) {
-	session, err := requireTransferSession(result)
-	if err != nil {
-		return result, err
-	}
-	cfg = completeDownloadConfig(cfg, session.offer.TargetDevice)
+	session := result.session
+	cfg.IMEI = firstNonEmpty(cfg.IMEI, session.offer.TargetDevice.IMEI)
 	if cfg.ActivationCode == "" && cfg.SMDPFQDN == "" {
 		return result, errDownloadInfoMissing
 	}
 	session.downloadActivated = status == ServiceStatusActivated
 	result.DownloadConfig = cfg
-	result.State = StatePendingDownload
-	result.Event = DownloadReadyEvent{Config: result.DownloadConfig}
+	result.setState(StatePendingDownload, DownloadReadyEvent{Config: result.DownloadConfig})
 	c.emit(result.Event)
 	return result, nil
 }
 
-func requireTransferSession(result *Result) (*transferSession, error) {
-	if result == nil || result.session == nil || result.session.offer == nil {
+func (r *Result) setState(state State, event Event) {
+	r.session.state, r.session.event = state, event
+	r.State, r.Event = state, event
+}
+
+func (r *Result) lockSession(ctx context.Context) (*transferSession, error) {
+	if r == nil || r.session == nil || r.session.offer == nil {
 		return nil, errors.New("transfer session is required")
 	}
-	return result.session, nil
-}
-
-func completeDownloadConfig(cfg DownloadConfig, target Device) DownloadConfig {
-	if cfg.IMEI == "" {
-		cfg.IMEI = target.IMEI
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return cfg
-}
-
-func (c *Client) pollInterval(resp *ODSAResponse) (time.Duration, bool) {
-	if !resp.PollingIntervalSet {
-		return c.transfer.entitlement.PollInterval, c.transfer.entitlement.PollInterval > 0
+	session := r.session
+	if !session.mu.TryLock() {
+		return nil, ErrTransferBusy
 	}
-	if resp.PollingInterval <= 0 {
-		return 0, false
-	}
-	switch resp.PollingIntervalUnit {
-	case 1:
-		return time.Duration(resp.PollingInterval) * time.Second, true
-	case 2:
-		return time.Duration(resp.PollingInterval) * 100 * time.Millisecond, true
-	default:
-		return time.Duration(resp.PollingInterval) * time.Minute, true
-	}
+	r.State, r.Event = session.state, session.event
+	return session, nil
 }
 
 func (c *Client) now() time.Time {
@@ -668,32 +577,4 @@ func (c *Client) offerCredential(offer *transferOffer) transferCredential {
 		return temporaryCredential(offer.TemporaryToken)
 	}
 	return authCredential(offer.AuthToken)
-}
-
-func (c *Client) waitForDownloadConfiguration(ctx context.Context, resp *ODSAResponse) (bool, error) {
-	// Pixel accepts a reusable download while its service is deactivated.
-	hasDownload := resp.Download.ActivationCode != "" || resp.Download.SMDPFQDN != ""
-	if hasDownload && resp.ServiceStatus == ServiceStatusDeactivated {
-		return true, nil
-	}
-	return c.waitForConfiguration(ctx, resp)
-}
-
-func (c *Client) waitForConfiguration(ctx context.Context, resp *ODSAResponse) (bool, error) {
-	switch resp.ServiceStatus {
-	case ServiceStatusActivated:
-		return true, nil
-	case ServiceStatusActivating:
-		interval, ok := c.pollInterval(resp)
-		if !ok {
-			return false, errPollingNotTriggered
-		}
-		return false, c.sleep(ctx, interval)
-	case ServiceStatusDeactivated:
-		return false, &CarrierDeniedError{Operation: OperationAcquireConf, Result: resp}
-	case ServiceStatusDeactivatedNoReuse:
-		return false, &CarrierDeniedError{Operation: OperationAcquireConf, Result: resp}
-	default:
-		return false, fmt.Errorf("unexpected service status %q", resp.ServiceStatus)
-	}
 }

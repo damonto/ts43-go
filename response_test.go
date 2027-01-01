@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -70,6 +71,49 @@ func TestOptionalIntUnmarshalText(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("UnmarshalText(%q) = %+v, want %+v", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDownloadInfoBelongsToItsOperation(t *testing.T) {
+	for _, body := range []string{
+		`{"ap2009":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"first.example, other.example","ProfileIccid":"initial"},"PrimaryConfiguration":{"ServiceStatus":3,"DownloadInfo":{"ProfileSmdpAddress":"ready.example","ProfileIccid":"ready"}}}}`,
+		`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="2"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="first.example, other.example"/><parm name="ProfileIccid" value="initial"/></characteristic><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="3"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="ready.example"/><parm name="ProfileIccid" value="ready"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`,
+	} {
+		client := newClient(Config{Entitlement: Entitlement{Server: "https://example.test"}, HTTPClient: &queueDoer{bodies: []string{body, body}}})
+		token := AuthToken{Value: "source"}
+		initial, err := client.ManageSubscription(t.Context(), ManageSubscriptionRequest{}, token)
+		if err != nil || initial.Download.ProfileICCID != "initial" || initial.Download.SMDPFQDN != "first.example" ||
+			!slices.Equal(initial.SMDPAddresses, []string{"first.example", "other.example"}) {
+			t.Fatalf("initial download = %+v, %v", initial, err)
+		}
+		ready, err := client.AcquireConfiguration(t.Context(), SubscriptionTransferRequest{}, token)
+		if err != nil || ready.Download.ProfileICCID != "ready" || !slices.Equal(ready.SMDPAddresses, []string{"ready.example"}) {
+			t.Fatalf("configuration download = %+v, %v", ready, err)
+		}
+	}
+}
+
+func TestDownloadCredentialsStayWithinNode(t *testing.T) {
+	for _, tt := range []struct {
+		name, download string
+		want           State
+		wantErr        bool
+	}{
+		{"address without local ICCID", `"ProfileSmdpAddress":"smdp.example"`, StatePendingConfiguration, true},
+		{"portal with incomplete address", `"ProfileSmdpAddress":"smdp.example","SubscriptionServiceURL":"https://portal.example"`, StatePendingWebsheet, false},
+		{"unpadded portal data", `"SubscriptionServiceURL":"https://portal.example","SubscriptionServiceUserData":"encodedValue=YQ"`, StatePendingWebsheet, false},
+		{"malformed activation code even with fallback", `"ProfileActivationCode":"LPA:1$smdp.example$raw","ProfileSmdpAddress":"smdp.example","ProfileIccid":"local"`, StatePendingConfiguration, true},
+		{"unpadded activation code", `"ProfileActivationCode":"` + base64.RawStdEncoding.EncodeToString([]byte("1$smdp.example$ok")) + `"`, StatePendingDownload, false},
+		{"malformed encoded portal data", `"SubscriptionServiceURL":"https://portal.example","SubscriptionServiceUserData":"encodedValue=!"`, StatePendingConfiguration, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := `{"ap2009":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"ICCID":"parent","DownloadInfo":{` + tt.download + `}}}}`
+			client := newClient(Config{Entitlement: Entitlement{Server: "https://example.test"}, HTTPClient: &queueDoer{bodies: []string{body}}})
+			result, err := client.Continue(t.Context(), pendingResult(StatePendingConfiguration, &transferSession{offer: alignmentOffer()}), ContinueRequest{})
+			if (err != nil) != tt.wantErr || result.State != tt.want {
+				t.Fatalf("state = %v, err = %v", result.State, err)
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -397,23 +398,49 @@ func wfcAuthTokenValidity(value string) (int, error) {
 	return max(validity.value, 0), nil
 }
 
-// WFCConfiguration contains the server's VERS values. Validity is in seconds;
-// negative sentinel pairs retain TS.43's stop-until-setting-change semantics.
+func (reply rawHTTPResponse) validateWFCActivation(method string, mode requestAuthMode) error {
+	mediaType, _, _ := strings.Cut(strings.ToLower(reply.contentType), ";")
+	mediaType = strings.TrimSpace(mediaType)
+	isXML := strings.Contains(mediaType, "xml") || mediaType == "text/vnd.wap.connectivity"
+	isJSON := strings.Contains(mediaType, "json")
+	if method == http.MethodGet && mode == authEAP {
+		if !isJSON || relayPacket(reply.body) == "" {
+			return errors.New("expected a JSON EAP challenge for initial WFC authentication")
+		}
+		return nil
+	}
+	if !isXML && !(method == http.MethodPost && isJSON) {
+		return fmt.Errorf("unexpected WFC entitlement response Content-Type %q", reply.contentType)
+	}
+	if json.Valid(reply.body) {
+		return errors.New("expected an XML WFC entitlement document")
+	}
+	return nil
+}
+
+// WFCConfiguration contains the server's VERS values. Validity is in seconds.
+// Negative sentinel pairs retain the TS.43 stop conditions.
 type WFCConfiguration struct {
 	Version  int
 	Validity int
 	Present  bool
 }
 
+const (
+	wfcVersionReset          = 0
+	wfcVersionKeep           = -1
+	wfcVersionUntilSettingOn = -2
+)
+
 func (v WFCConfiguration) resetToDefault() bool {
-	return v.Version <= 0 || v.Validity < 0
+	return v.Version <= wfcVersionReset || v.Validity < 0
 }
 
 func (v WFCConfiguration) requestVersion() int {
-	if !v.resetToDefault() || (v.Version == -1 || v.Version == -2) && v.Version == v.Validity {
+	if !v.resetToDefault() || (v.Version == wfcVersionKeep || v.Version == wfcVersionUntilSettingOn) && v.Version == v.Validity {
 		return v.Version
 	}
-	return 0
+	return wfcVersionReset
 }
 
 func (v *WFCConfiguration) UnmarshalJSON(data []byte) error {

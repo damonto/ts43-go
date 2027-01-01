@@ -28,9 +28,12 @@ func targetTerminalID(entitlement Entitlement, target Device) string {
 }
 
 func sendAllTargetTerminalIDs(entitlement Entitlement) bool {
-	// Pixel enables multi-IMEI sharing for carriers advertising TS.43 14.0+.
-	version, err := strconv.ParseFloat(strings.TrimSpace(entitlement.Version), 64)
-	return err == nil && version >= 14
+	return !entitlement.DisableMultiIMEISharing && versionAtLeast(entitlement.Version, 14)
+}
+
+func versionAtLeast(value string, minimum float64) bool {
+	version, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	return err == nil && version >= minimum
 }
 
 func manageSubscriptionOperation(entitlement Entitlement, req ManageSubscriptionRequest) ODSAOperation {

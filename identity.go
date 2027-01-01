@@ -1,6 +1,12 @@
 package ts43
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
+
+// ErrSIMChanged indicates that the authentication channel reports a different subscription.
+var ErrSIMChanged = errors.New("authentication channel does not match the requested SIM")
 
 type Identity struct {
 	ICCID        string
@@ -15,6 +21,27 @@ type Identity struct {
 
 func mccMNC(i Identity) string {
 	return i.MCC + i.MNC
+}
+
+func (i Identity) sameSubscription(current Identity) bool {
+	return i.IMSI != "" && i.IMSI == current.IMSI && (i.ICCID == "" || i.ICCID == current.ICCID)
+}
+
+func bestCarrierMatches[T any](records []T, score func(T) (int, bool)) []T {
+	var matches []T
+	best := -1
+	for _, record := range records {
+		value, ok := score(record)
+		if !ok || value < best {
+			continue
+		}
+		if value > best {
+			matches = matches[:0]
+			best = value
+		}
+		matches = append(matches, record)
+	}
+	return matches
 }
 
 type carrierMatch struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -32,14 +33,17 @@ type Config struct {
 	Source      Endpoint
 	// Target.Channel is required to refresh credentials with the activated
 	// target profile when a post-download token expires or is rejected (401/511).
-	Target     Endpoint
-	Companion  Device
-	Events     chan<- Event
-	AppVersion string
-	ClientTS43 string
-	Realm      string
-	Now        func() time.Time
-	Sleep      func(context.Context, time.Duration) error
+	Target    Endpoint
+	Companion Device
+	// TransferNotificationToken is the target device's FCM token for
+	// carriers that support delayed download notifications.
+	TransferNotificationToken string
+	Events                    chan<- Event
+	AppVersion                string
+	ClientTS43                string
+	Realm                     string
+	Now                       func() time.Time
+	Sleep                     func(context.Context, time.Duration) error
 }
 
 type Entitlement struct {
@@ -53,8 +57,11 @@ type Entitlement struct {
 	// types 2, 9, and 11. Types 3, 6, and 7 include them unconditionally.
 	SetTargetTerminalFields bool
 	// SetCheckEligibilityTargetTerminalID includes the target identifier in
-	// CheckEligibility. TS.43 14.0+ includes it regardless of this flag.
+	// CheckEligibility. Multi-IMEI sharing also enables it on TS.43 14.0+.
 	SetCheckEligibilityTargetTerminalID bool
+	// DisableMultiIMEISharing overrides Pixel's default for GMS flag 45839634.
+	// A carrier can still require the primary target IMEI for CheckEligibility.
+	DisableMultiIMEISharing bool
 	// SupportRetryAfter allows download-configuration polling to continue on HTTP
 	// 503. UseServerRetryAfterDelay selects the Retry-After delay in seconds when
 	// valid; otherwise the carrier's PollInterval is used.
@@ -62,8 +69,8 @@ type Entitlement struct {
 	// UseServerRetryAfterDelay defaults to true in catalog records when omitted.
 	// Direct Entitlement configuration uses this value as supplied.
 	UseServerRetryAfterDelay bool
-	// EnableDelayedESIMPushNotification preserves the carrier capability. This
-	// library does not register notification tokens or receive push messages.
+	// EnableDelayedESIMPushNotification permits sending TransferNotificationToken
+	// during a transfer and its pre-installation configuration checks.
 	EnableDelayedESIMPushNotification bool
 	// SupportsMultipleTransfer preserves the carrier capability for integrating
 	// applications. Each Transfer invocation still manages one subscription.
@@ -78,7 +85,9 @@ type Entitlement struct {
 	PollInterval           time.Duration
 	PollTimeout            time.Duration
 	AutoRetry511Limit      int
-	App                    string
+	// AutoRetry511LimitSet makes an explicit zero disable retries.
+	AutoRetry511LimitSet bool
+	App                  string
 	// OmitAppName preserves an explicit empty carrier app_name.
 	OmitAppName         bool
 	AppName             string
@@ -99,9 +108,9 @@ type Channel interface {
 
 type Device struct {
 	IMEI string
-	// IMEIs lists all device IMEIs. TS.43 14.0+ joins target IMEIs with commas
-	// in target_terminal_id where that field is sent, falling back to IMEI
-	// when this list is empty. The request's terminal_id remains IMEI.
+	// IMEIs lists all device IMEIs. With multi-IMEI sharing enabled, TS.43
+	// 14.0+ joins this list in target_terminal_id. Other requests that send
+	// that field, or devices with an empty list, use IMEI.
 	IMEIs               []string
 	ICCID               string
 	EID                 string
@@ -234,9 +243,13 @@ type ContinueRequest struct {
 }
 
 type ActivationResult struct {
+	// ICCID identifies the profile that the LPA installed.
 	ICCID string
 }
 
+// Result is an in-memory transfer handle. Its exported fields describe the
+// latest action. Read them after the active Continue or CompleteActivation
+// call finishes, including when a concurrent call returns ErrTransferBusy.
 type Result struct {
 	State               State
 	Event               Event
@@ -250,10 +263,16 @@ type Result struct {
 }
 
 type transferSession struct {
-	offer              *transferOffer
-	sourceProfileICCID string
-	websheetOpen       bool
-	profileInstalled   bool
+	mu                     sync.Mutex
+	state                  State
+	event                  Event
+	updateAccepted         bool
+	client                 *Client
+	offer                  *transferOffer
+	sourceProfileICCID     string
+	websheetOpen           bool
+	websheetDownloadStatus ServiceStatus
+	profileInstalled       bool
 
 	// downloadActivated carries Google's isActivated download-credential flag.
 	downloadActivated bool
@@ -265,6 +284,7 @@ type transferOffer struct {
 	TargetDevice       Device
 	AuthToken          AuthToken
 	TemporaryToken     TemporaryToken
+	installedICCID     string
 	activationIdentity *Identity
 }
 

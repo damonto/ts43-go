@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,10 +26,11 @@ func TestDiscoveryRetainsPollingDefaultsAndCarrierRetryLimit(t *testing.T) {
 		t.Run(fmt.Sprint(retry), func(t *testing.T) {
 			configs := &EntitlementConfigs{records: []entitlementRecord{{MCCMNC: "23420", EntitlementServer: "https://carrier.example", SupportEsimToEsimTransfer: true, TransferTypeEsim: 2, AutoRetry511Limit: &retry}}}
 			client := newClient(Config{Entitlements: configs})
-			if err := client.discoverEntitlement(Identity{MCC: "234", MNC: "20"}); err != nil {
+			resolved, err := client.forIdentity(Identity{MCC: "234", MNC: "20"})
+			if err != nil {
 				t.Fatal(err)
 			}
-			ent := client.transfer.entitlement
+			ent := resolved.transfer.entitlement
 			if ent.PollTimeout != 10*time.Minute || ent.PollInterval != time.Minute || ent.AutoRetry511Limit != retry {
 				t.Fatalf("discovered defaults: interval=%s timeout=%s retries=%d", ent.PollInterval, ent.PollTimeout, ent.AutoRetry511Limit)
 			}
@@ -789,7 +791,7 @@ func TestSelectEntitlementRecordIdentityMatching(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := selectEntitlementRecord(records, tt.identity)
+			got, err := selectEntitlementRecord(records, tt.identity, SIMTypeESIM)
 			if tt.wantErr != nil {
 				if !errors.Is(err, tt.wantErr) {
 					t.Errorf("selectEntitlementRecord() error = %v, want %v", err, tt.wantErr)
@@ -813,9 +815,61 @@ func TestSelectEntitlementRecordEqualSpecificityIsAmbiguous(t *testing.T) {
 		{MCCMNC: "00101", GID1: &first, CarrierName: "first", EntitlementServer: "first"},
 		{MCCMNC: "00101", GID1: &second, CarrierName: "second", EntitlementServer: "second"},
 	}
-	_, err := selectEntitlementRecord(records, Identity{MCC: "001", MNC: "01", GID1: "aa"})
+	_, err := selectEntitlementRecord(records, Identity{MCC: "001", MNC: "01", GID1: "aa"}, SIMTypeESIM)
 	if !errors.Is(err, ErrEntitlementAmbiguous) {
 		t.Errorf("selectEntitlementRecord() error = %v, want %v", err, ErrEntitlementAmbiguous)
+	}
+}
+
+func TestDiscoveryRejectsConflictingSettingsInEitherOrder(t *testing.T) {
+	identity := Identity{MCC: "001", MNC: "01"}
+	first := entitlementRecord{MCCMNC: "00101", CarrierName: "same", EntitlementServer: "https://example.test", SupportEsimToEsimTransfer: true, TransferTypeEsim: 3}
+	other := first
+	other.UseHTTPPost = true
+	wfc := wfcRecord{MCCMNC: "00101", CarrierName: "same", EntitlementServer: "https://example.test"}
+	otherWFC := wfc
+	otherWFC.ShowVoWiFiWebview = true
+	transfers, calling := []entitlementRecord{first, other}, []wfcRecord{wfc, otherWFC}
+	for range 2 {
+		if _, err := (&EntitlementConfigs{records: transfers}).Discover(identity, SIMTypeESIM); !errors.Is(err, ErrEntitlementAmbiguous) {
+			t.Fatalf("transfer conflict = %v", err)
+		}
+		if _, err := (&WFCConfigs{records: calling}).Discover(identity); !errors.Is(err, ErrWFCConfigAmbiguous) {
+			t.Fatalf("WFC conflict = %v", err)
+		}
+		slices.Reverse(transfers)
+		slices.Reverse(calling)
+	}
+	other.UseHTTPPost = false
+	other.TransferTypePsim = 9
+	if _, err := (&EntitlementConfigs{records: []entitlementRecord{first, other}}).Discover(identity, SIMTypeESIM); err != nil {
+		t.Fatalf("equivalent eSIM records = %v", err)
+	}
+}
+
+func TestExplicitZeroDisablesAuthenticationRetries(t *testing.T) {
+	for _, catalog := range []bool{false, true} {
+		requests := 0
+		cfg := Config{
+			Entitlement: Entitlement{Server: "https://example.test", AutoRetry511LimitSet: true},
+			HTTPClient: fakeDoer(func(*http.Request) (*http.Response, error) {
+				requests++
+				return response(http.StatusNetworkAuthenticationRequired, ""), nil
+			}),
+		}
+		if catalog {
+			var records EntitlementConfigs
+			if err := records.UnmarshalBinary([]byte(`[{"mccmnc":"00101","entitlementServer":"https://example.test","supportEsimToEsimTransfer":true,"transferTypeEsim":3,"autoRetry511Limit":0}]`)); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Entitlement = Entitlement{}
+			cfg.Entitlements = &records
+		}
+		client := newClient(cfg)
+		_, err := client.Authenticate(t.Context(), Identity{MCC: "001", MNC: "01", IMSI: "001010000000001"}, Device{})
+		if !isHTTPStatus(err, http.StatusNetworkAuthenticationRequired) || requests != 1 {
+			t.Fatalf("catalog=%v, requests=%d, err=%v", catalog, requests, err)
+		}
 	}
 }
 

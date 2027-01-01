@@ -21,6 +21,8 @@ func TestWireTextCodecs(t *testing.T) {
 		{"plain base64 alphabet", "test", "test", false},
 		{"plain whitespace", "  test  ", "  test  ", false},
 		{"encoded", "encodedValue=dGVzdA==", "test", false},
+		{"unpadded", "encodedValue=dGVzdA", "test", false},
+		{"broken line", "encodedValue=dG\nVzdA==", "", true},
 		{"malformed prefix", "encodedValue=!!!", "", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -15,8 +15,9 @@ var (
 )
 
 const (
-	appVoLTE  = "ap2003"
-	appSMSOIP = "ap2005"
+	defaultWFCEntitlementVersion = "2.0"
+	appVoLTE                     = "ap2003"
+	appSMSOIP                    = "ap2005"
 )
 
 const (
@@ -136,7 +137,19 @@ func (s *WFCProvisionStatus) UnmarshalText(text []byte) error {
 
 type WFCActivationMode int
 
+// WFCRequestMode selects the Pixel activation GET or the carrier IMS request.
+type WFCRequestMode uint8
+
+const (
+	// WFCRequestAuto uses the activation GET for a single, default VoWiFi
+	// query. Carrier overrides and IMS provisioning select the carrier request.
+	WFCRequestAuto WFCRequestMode = iota
+	WFCRequestActivation
+	WFCRequestCarrier
+)
+
 type WFCConfig struct {
+	RequestMode                      WFCRequestMode
 	CarrierName                      string
 	Server                           string
 	App                              string
@@ -161,6 +174,7 @@ type WFCResult struct {
 	ConfigurationReset bool
 	Cancelled          bool
 	request            *WFCEntitlementRequest
+	client             *Client
 }
 
 type WFCEntitlementRequest struct {
@@ -168,6 +182,8 @@ type WFCEntitlementRequest struct {
 	Device    Device
 	Config    WFCConfig
 	AuthToken AuthToken
+	// NotificationToken is the optional FCM token for this subscription.
+	NotificationToken string
 	// Configuration is the VERS state from the last check for this SIM and server.
 	// It is used when Config.NeedsIMSProvisioning is enabled.
 	Configuration WFCConfiguration
@@ -210,31 +226,19 @@ func (c *WFCConfigs) Discover(identity Identity) (WFCConfig, error) {
 }
 
 func selectWFCRecord(records []wfcRecord, identity Identity) (wfcRecord, error) {
-	var matches []wfcRecord
-	bestScore := -1
-	for _, record := range records {
-		score, ok := record.match().score(identity)
-		if !ok || score < bestScore {
-			continue
-		}
-		if score > bestScore {
-			matches = matches[:0]
-			bestScore = score
-		}
-		if slices.ContainsFunc(matches, func(match wfcRecord) bool {
-			return match.CarrierName == record.CarrierName
-		}) {
-			continue
-		}
-		matches = append(matches, record)
+	matches := bestCarrierMatches(records, func(record wfcRecord) (int, bool) {
+		return record.match().score(identity)
+	})
+	if len(matches) == 0 {
+		return wfcRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrWFCConfigNotFound, mccMNC(identity))
 	}
-	if len(matches) == 1 {
-		return matches[0], nil
+	config := matches[0].config()
+	for _, record := range matches[1:] {
+		if record.config() != config {
+			return wfcRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrWFCConfigAmbiguous, mccMNC(identity))
+		}
 	}
-	if len(matches) > 1 {
-		return wfcRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrWFCConfigAmbiguous, mccMNC(identity))
-	}
-	return wfcRecord{}, fmt.Errorf("%w for MCCMNC %s", ErrWFCConfigNotFound, mccMNC(identity))
+	return matches[0], nil
 }
 
 func (r wfcRecord) match() carrierMatch {
@@ -253,7 +257,7 @@ func (r wfcRecord) config() WFCConfig {
 		Server:                           r.EntitlementServer,
 		App:                              r.App,
 		AppName:                          r.AppName,
-		Version:                          firstNonEmpty(r.EntitlementVersion, "2.0"),
+		Version:                          firstNonEmpty(r.EntitlementVersion, defaultWFCEntitlementVersion),
 		UsePost:                          r.UseHTTPPost,
 		ClientTS43:                       firstNonEmpty(r.ClientTS43, DefaultWFCClientTS43),
 		DefaultServiceEntitlementEnabled: r.DefaultServiceEntitlementEnabled,
@@ -298,24 +302,21 @@ func (s WFCStatus) ActivationMode() WFCActivationMode {
 	if s.EntitlementStatus == WFCEntitlementProvisioning {
 		return WFCActivationInProgress
 	}
+	termsReady := s.TCStatus == WFCTCAvailable || s.TCStatus == WFCTCNotRequired
+	addressReady := s.AddrStatus == WFCAddressAvailable || s.AddrStatus == WFCAddressNotRequired
 	if s.EntitlementStatus == WFCEntitlementDisabled {
 		if s.TCStatus == WFCTCNotAvailable || s.AddrStatus == WFCAddressNotAvailable {
 			return WFCActivationWebView
 		}
 		if s.TCStatus == WFCTCInProgress ||
 			s.AddrStatus == WFCAddressInProgress ||
-			s.ProvStatus == WFCProvisionInProgress ||
-			(s.ProvStatus == WFCProvisionNotProvisioned &&
-				(s.TCStatus == WFCTCAvailable || s.TCStatus == WFCTCNotRequired) &&
-				(s.AddrStatus == WFCAddressAvailable || s.AddrStatus == WFCAddressNotRequired)) {
+			(termsReady && addressReady && (s.ProvStatus == WFCProvisionNotProvisioned || s.ProvStatus == WFCProvisionInProgress)) {
 			return WFCActivationInProgress
 		}
 		return WFCActivationUnavailable
 	}
-	if s.EntitlementStatus == WFCEntitlementEnabled &&
-		(s.ProvStatus == WFCProvisionProvisioned || s.ProvStatus == WFCProvisionNotRequired) &&
-		(s.TCStatus == WFCTCAvailable || s.TCStatus == WFCTCNotRequired) &&
-		(s.AddrStatus == WFCAddressAvailable || s.AddrStatus == WFCAddressNotRequired) {
+	if s.EntitlementStatus == WFCEntitlementEnabled && termsReady && addressReady &&
+		(s.ProvStatus == WFCProvisionProvisioned || s.ProvStatus == WFCProvisionNotRequired) {
 		return WFCActivationAvailable
 	}
 	return WFCActivationUnavailable
@@ -331,7 +332,7 @@ func (c WFCConfig) ShouldShowWebFlow(status WFCStatus) bool {
 // ShouldShowAddressUpdate allows an entitled user to update their emergency
 // address even when the carrier skips initial activation.
 func (c WFCConfig) ShouldShowAddressUpdate(status WFCStatus) bool {
-	return c.ShowVoWiFiWebview && status.ServiceFlowURL != "" && !status.Incompatible()
+	return c.ShowVoWiFiWebview && status.ServiceFlowURL != "" && status.Entitled()
 }
 
 // CheckWFCEntitlement queries the carrier using cfg's HTTP transport and source SIM.
@@ -364,6 +365,7 @@ func (c *Client) CheckWFCEntitlement(ctx context.Context, req WFCEntitlementRequ
 	req.AuthToken.Cookies = slices.Clone(result.AuthToken.Cookies)
 	req.Configuration = result.Configuration
 	result.request = &req
+	result.client = c
 	return result, nil
 }
 
@@ -371,7 +373,12 @@ func (c *Client) CheckWFCEntitlement(ctx context.Context, req WFCEntitlementRequ
 // recheck failure it returns the previous status, with any rejected credentials
 // removed. The caller owns the device's WFC setting.
 func (c *Client) ContinueWFC(ctx context.Context, previous WFCResult, callback WebsheetResult) (WFCResult, error) {
-	if previous.request == nil {
+	return previous.Continue(ctx, callback)
+}
+
+// Continue handles a WFC portal callback using the original client and SIM.
+func (previous WFCResult) Continue(ctx context.Context, callback WebsheetResult) (WFCResult, error) {
+	if previous.request == nil || previous.client == nil {
 		return previous, errors.New("WFC request is required")
 	}
 	switch callback.Event {
@@ -379,7 +386,7 @@ func (c *Client) ContinueWFC(ctx context.Context, previous WFCResult, callback W
 		previous.Cancelled = true
 		return previous, nil
 	case WebsheetEventVoWiFiEntitlementChanged:
-		result, err := c.CheckWFCEntitlement(ctx, *previous.request)
+		result, err := previous.client.CheckWFCEntitlement(ctx, *previous.request)
 		if err == nil {
 			return result, nil
 		}
@@ -398,10 +405,35 @@ func (c *Client) ContinueWFC(ctx context.Context, previous WFCResult, callback W
 	}
 }
 
+func (cfg WFCConfig) requestProfile() (requestProfile, error) {
+	switch cfg.RequestMode {
+	case WFCRequestAuto:
+		if cfg.NeedsIMSProvisioning || cfg.UsePost || cfg.AppName != "" ||
+			(cfg.App != "" && cfg.App != AppVoWiFi) || (cfg.Version != "" && cfg.Version != defaultWFCEntitlementVersion) ||
+			(cfg.ClientTS43 != "" && cfg.ClientTS43 != DefaultWFCClientTS43) {
+			return carrierRequest, nil
+		}
+		return wfcActivationGET, nil
+	case WFCRequestCarrier:
+		return carrierRequest, nil
+	case WFCRequestActivation:
+		if cfg.NeedsIMSProvisioning {
+			return 0, errors.New("multi-app IMS provisioning requires a carrier request")
+		}
+		return wfcActivationGET, nil
+	default:
+		return 0, fmt.Errorf("unknown WFC request mode %d", cfg.RequestMode)
+	}
+}
+
 func (c *Client) checkWFCEntitlementOnce(ctx context.Context, input WFCEntitlementRequest) (WFCResult, error) {
 	cfg, device, token := input.Config, input.Device, input.AuthToken
 	if cfg.Server == "" {
 		return WFCResult{}, errors.New("wfc entitlement server is required")
+	}
+	profile, err := cfg.requestProfile()
+	if err != nil {
+		return WFCResult{}, err
 	}
 	next := *c
 	next.transfer.entitlement = Entitlement{
@@ -410,7 +442,7 @@ func (c *Client) checkWFCEntitlementOnce(ctx context.Context, input WFCEntitleme
 		Timeout: c.transfer.entitlement.Timeout,
 	}
 	req := ServiceEntitlementRequest{
-		EntitlementVersion:  firstNonEmpty(cfg.Version, "2.0"),
+		EntitlementVersion:  firstNonEmpty(cfg.Version, defaultWFCEntitlementVersion),
 		App:                 firstNonEmpty(cfg.App, AppVoWiFi),
 		TerminalID:          device.IMEI,
 		TerminalVendor:      device.Vendor,
@@ -420,6 +452,7 @@ func (c *Client) checkWFCEntitlementOnce(ctx context.Context, input WFCEntitleme
 		Accept:              WFCResponseAccept,
 		ClientTS43:          firstNonEmpty(cfg.ClientTS43, DefaultWFCClientTS43),
 		AuthenticationToken: token.Value,
+		NotificationToken:   input.NotificationToken,
 		Cookies:             token.Cookies,
 	}
 	var additionalApps []string
@@ -427,7 +460,7 @@ func (c *Client) checkWFCEntitlementOnce(ctx context.Context, input WFCEntitleme
 		req.RequestVersion = strconv.Itoa(input.Configuration.requestVersion())
 		additionalApps = []string{appVoLTE, appSMSOIP}
 	}
-	transport := entitlementTransport{client: &next, channel: next.transfer.source.Channel}
+	transport := entitlementTransport{client: &next, channel: next.transfer.source.Channel, profile: profile}
 	body, cookies, err := transport.callRaw(ctx, input.Identity, req, ODSAOperation{}, additionalApps...)
 	if err != nil {
 		return WFCResult{}, err

@@ -120,13 +120,13 @@ func ts43ActivationCode(cfg ts43.DownloadConfig) (*lpa.ActivationCode, error) {
 }
 
 func installedICCID(reader *bufio.Reader, w io.Writer, cfg ts43.DownloadConfig, result *sgp22.LoadBoundProfilePackageResponse) (string, error) {
-	if cfg.ProfileICCID != "" {
-		return cfg.ProfileICCID, nil
-	}
 	if result != nil && result.Notification != nil {
 		if iccid := result.Notification.ICCID.String(); iccid != "" {
 			return iccid, nil
 		}
+	}
+	if cfg.ProfileICCID != "" {
+		return cfg.ProfileICCID, nil
 	}
 	return prompt(reader, w, "Installed ICCID: ")
 }

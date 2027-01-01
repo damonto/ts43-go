@@ -16,12 +16,173 @@ import (
 	"time"
 )
 
+const directDownloadResponse = `{"ap2009":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}`
+
+func pendingResult(state State, session *transferSession) *Result {
+	result := &Result{session: session}
+	result.setState(state, nil)
+	return result
+}
+
 func alignmentOffer() *transferOffer {
 	return &transferOffer{
 		SourceIdentity: Identity{MCC: "234", MNC: "20", IMSI: "234201234567890", ICCID: "8910000000000000000"},
 		SourceDevice:   Device{IMEI: "111111111111111", ICCID: "8910000000000000000", EntitlementProtocol: 1},
 		TargetDevice:   Device{IMEI: "222222222222222", EID: "89049032000001000000000000000000"},
 		AuthToken:      AuthToken{Value: "auth"},
+	}
+}
+
+func TestTransferBindsCarrierToSourceSIM(t *testing.T) {
+	first := Identity{MCC: "001", MNC: "01", IMSI: "001010000000001", ICCID: "8900000000000000001"}
+	second := Identity{MCC: "001", MNC: "02", IMSI: "001020000000001", ICCID: "8900000000000000002"}
+	channel := &identityChannel{identity: first}
+	var catalog EntitlementConfigs
+	if err := catalog.UnmarshalBinary([]byte(`[
+		{"mccmnc":"00101","entitlementServer":"https://a.example","supportEsimToEsimTransfer":true,"transferTypeEsim":3,"enableDelayedEsimPushNotification":true},
+		{"mccmnc":"00102","entitlementServer":"https://b.example","useHttpPost":true,"supportEsimToEsimTransfer":true,"transferTypeEsim":3}
+	]`)); err != nil {
+		t.Fatal(err)
+	}
+	var hosts []string
+	cfg := Config{
+		Source:                    Endpoint{Channel: channel, Device: Device{IMEI: "111111111111111"}},
+		Target:                    Endpoint{Device: Device{IMEI: "222222222222222", EID: "89000000000000000000000000000000"}},
+		Entitlements:              &catalog,
+		TransferNotificationToken: "target-push-token",
+		HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
+			host := req.URL.Host
+			hosts = append(hosts, host)
+			identity, method := first, http.MethodGet
+			if host == "b.example" {
+				identity, method = second, http.MethodPost
+			}
+			if req.Method != method {
+				t.Errorf("%s method = %s, want %s", host, req.Method, method)
+			}
+			fields := alignmentRequestFields(t, req)
+			wantPush := host == "a.example" && Operation(fields.Get("operation")) == OperationManage
+			if fields.Has("notif_token") != wantPush || fields.Has("notif_action") != wantPush {
+				t.Errorf("unexpected notification fields for %s on %s", fields.Get("operation"), host)
+			}
+			if fields.Get("operation") != "" && (fields.Get("IMSI") != identity.IMSI || fields.Get("token") != host) {
+				t.Fatalf("request to %s used another SIM's credential", host)
+			}
+			switch Operation(fields.Get("operation")) {
+			case "":
+				return response(200, fmt.Sprintf(`{"TOKEN":{"token":%q,"Validity":3600}}`, host)), nil
+			case OperationCheck:
+				return response(200, `{"ap2009":{"OperationResult":1,"PrimaryAppEligibility":1}}`), nil
+			case OperationManage:
+				if got := fields.Get("old_terminal_iccid"); got != identity.ICCID {
+					t.Errorf("request to %s sent old_terminal_iccid %q, want %q", host, got, identity.ICCID)
+				}
+				if fields.Has("MSG_btn") {
+					return response(200, `{"ap2009":{"OperationResult":1,"SubscriptionResult":5}}`), nil
+				}
+				return response(200, `{"ap2009":{"OperationResult":1,"SubscriptionResult":8,"MSG":{"Message":"Continue?"}}}`), nil
+			default:
+				t.Fatalf("unexpected operation %q", fields.Get("operation"))
+				return nil, nil
+			}
+		}),
+	}
+	client, err := New(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := client.Transfer(t.Context())
+	if err != nil || pending.State != StatePendingUserInput {
+		t.Fatalf("first transfer = %+v, %v", pending, err)
+	}
+	channel.identity = second
+	other, err := client.Transfer(t.Context())
+	if err != nil || other.State != StatePendingUserInput {
+		t.Fatalf("second transfer = %+v, %v", other, err)
+	}
+	done, err := client.Continue(t.Context(), pending, ContinueRequest{UserInput: &UserInputResult{Button: MessageButtonAccepted}})
+	if err != nil || done != pending || done.State != StateDismissed {
+		t.Fatalf("resumed first transfer = %+v, %v", done, err)
+	}
+	if want := []string{"a.example", "a.example", "a.example", "b.example", "b.example", "b.example", "a.example"}; !slices.Equal(hosts, want) {
+		t.Fatalf("hosts = %v, want %v", hosts, want)
+	}
+
+	cfg.Source.Device.ICCID = first.ICCID
+	pinned, err := New(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := len(hosts)
+	if _, err := pinned.Transfer(t.Context()); !errors.Is(err, ErrSIMChanged) || len(hosts) != calls {
+		t.Fatalf("conflicting source ICCID made %d HTTP calls, err = %v", len(hosts)-calls, err)
+	}
+	channel.identity = first
+	channel.identity.ICCID = ""
+	if _, err := pinned.Transfer(t.Context()); err != nil {
+		t.Fatalf("use configured source ICCID when the channel omits it: %v", err)
+	}
+}
+
+func TestDownloadConfigurationRequiresUsableNode(t *testing.T) {
+	const ready = `{"ap2009":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileIccid":"installed","ProfileSmdpAddress":"ready.example"}}}}`
+	for _, format := range []string{"XML", "JSON"} {
+		for _, tt := range []struct {
+			name, op, status  string
+			emptyNode, denied bool
+			calls             int
+		}{
+			{"no operation result", "", "1", false, true, 1},
+			{"zero operation result", "0", "1", false, true, 1},
+			{"activated before node arrives", "1", "1", false, false, 2},
+			{"deactivated before node arrives", "1", "3", false, false, 2},
+			{"activated with empty node", "1", "1", true, false, 1},
+			{"deactivated with empty node", "1", "3", true, false, 1},
+			{"deactivated without reuse", "1", "4", false, true, 1},
+		} {
+			t.Run(format+"/"+tt.name, func(t *testing.T) {
+				op, node := "", ""
+				var body string
+				if format == "XML" {
+					if tt.op != "" {
+						op = fmt.Sprintf(`<parm name="OperationResult" value="%s"/>`, tt.op)
+					}
+					if tt.emptyNode {
+						node = `<characteristic type="DownloadInfo"/>`
+					}
+					body = fmt.Sprintf(`<wap-provisioningdoc><characteristic type="APPLICATION">%s<characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="%s"/><parm name="PollingInterval" value="1"/>%s</characteristic></characteristic></wap-provisioningdoc>`, op, tt.status, node)
+				} else {
+					if tt.op != "" {
+						op = fmt.Sprintf(`"OperationResult":%s,`, tt.op)
+					}
+					if tt.emptyNode {
+						node = `,"DownloadInfo":{}`
+					}
+					body = fmt.Sprintf(`{"ap2009":{%s"PrimaryConfiguration":{"ServiceStatus":%s,"PollingInterval":1%s}}}`, op, tt.status, node)
+				}
+				doer := &queueDoer{bodies: []string{body, ready}}
+				client := newClient(Config{Entitlement: Entitlement{Server: "https://example.test"}, HTTPClient: doer, Sleep: func(context.Context, time.Duration) error { return nil }})
+				result, err := client.Continue(t.Context(), pendingResult(StatePendingConfiguration, &transferSession{offer: alignmentOffer()}), ContinueRequest{})
+				var denied *CarrierDeniedError
+				switch {
+				case tt.denied:
+					if !errors.As(err, &denied) || denied.Result != result.Configuration {
+						t.Fatalf("carrier denial = %v", err)
+					}
+				case tt.emptyNode:
+					if !errors.Is(err, errDownloadInfoMissing) || result.State != StatePendingConfiguration {
+						t.Fatalf("empty node = %+v, %v", result, err)
+					}
+				default:
+					if err != nil || result.State != StatePendingDownload || result.DownloadConfig.SMDPFQDN != "ready.example" {
+						t.Fatalf("resumed download = %+v, %v", result, err)
+					}
+				}
+				if doer.calls != tt.calls {
+					t.Fatalf("calls = %d, want %d", doer.calls, tt.calls)
+				}
+			})
+		}
 	}
 }
 
@@ -34,7 +195,7 @@ func TestConfigurationReadinessDependsOnStage(t *testing.T) {
 		{name: "Google reusable download", status: 3, download: true},
 
 		{name: "Google activating waits", status: 2, download: true, pending: true},
-		{name: "deactivated without download", status: 3, denied: true},
+		{name: "deactivated without download", status: 3, pending: true},
 		{name: "no reuse cannot download", status: 4, download: true, denied: true},
 		{name: "installed deactivated cannot confirm activation", status: 3, download: true, installed: true, denied: true},
 		{name: "installed activating cannot confirm activation", status: 2, download: true, installed: true, pending: true},
@@ -45,7 +206,7 @@ func TestConfigurationReadinessDependsOnStage(t *testing.T) {
 			pause := errors.New("poll paused")
 			download := ""
 			if tt.download {
-				download = `,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}`
+				download = `,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}`
 			}
 			client := newClient(Config{Entitlement: Entitlement{Server: "https://carrier.example"}, Sleep: func(context.Context, time.Duration) error { waits++; return pause }, HTTPClient: fakeDoer(func(req *http.Request) (*http.Response, error) {
 				if Operation(req.URL.Query().Get("operation")) != OperationAcquireConf {
@@ -53,10 +214,10 @@ func TestConfigurationReadinessDependsOnStage(t *testing.T) {
 				}
 				return response(200, fmt.Sprintf(`{"APPLICATION":{"OperationResult":1,"PrimaryConfigurations":[{"PrimaryConfiguration":{"ServiceStatus":%d,"PollingInterval":1%s}}]}}`, tt.status, download)), nil
 			})})
-			result := &Result{State: StatePendingConfiguration, session: &transferSession{offer: alignmentOffer()}}
+			result := pendingResult(StatePendingConfiguration, &transferSession{offer: alignmentOffer()})
 			if tt.installed {
-				result.State = StatePendingActivation
-				result.UpdateSubscription = &ODSAResponse{OperationResult: OperationResultSuccess, SubscriptionResult: SubscriptionResultDone}
+				result.setState(StatePendingActivation, ActivationPendingEvent{})
+				result.session.updateAccepted = true
 			}
 			next, err := client.Continue(t.Context(), result, ContinueRequest{})
 			var denied *CarrierDeniedError
@@ -86,14 +247,91 @@ func TestConfigurationReadinessDependsOnStage(t *testing.T) {
 	}
 }
 
+func TestPollingIntervalsByPhaseAndDeadline(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		state    State
+		unit     int
+		budget   time.Duration
+		wantWait time.Duration
+	}{
+		{"download seconds", StatePendingConfiguration, 1, time.Hour, 2 * time.Second},
+		{"download tenths", StatePendingConfiguration, 2, time.Hour, 200 * time.Millisecond},
+		{"download unknown unit", StatePendingConfiguration, 9, time.Hour, 2 * time.Minute},
+		{"activation ignores unit", StatePendingActivation, 2, time.Hour, 2 * time.Minute},
+		{"download deadline", StatePendingConfiguration, 0, time.Second, time.Second},
+		{"activation deadline", StatePendingActivation, 1, time.Second, time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Unix(0, 0)
+			doer := &queueDoer{bodies: []string{
+				fmt.Sprintf(`{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":2,"PollingIntervalUnit":%d}}}`, tt.unit),
+				`{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`,
+			}}
+			client := newClient(Config{
+				Entitlement: Entitlement{Server: "https://carrier.example", PollTimeout: tt.budget},
+				HTTPClient:  doer,
+				Now:         func() time.Time { return now },
+				Sleep: func(_ context.Context, delay time.Duration) error {
+					if delay != tt.wantWait {
+						t.Fatalf("sleep = %v, want %v", delay, tt.wantWait)
+					}
+					now = now.Add(delay)
+					return nil
+				},
+			})
+			result := pendingResult(tt.state, &transferSession{offer: alignmentOffer()})
+			wantState := StatePendingDownload
+			if tt.state == StatePendingActivation {
+				result.session.updateAccepted = true
+				wantState = StateDone
+			}
+			result, err := client.Continue(t.Context(), result, ContinueRequest{})
+			if tt.wantWait == tt.budget {
+				if err == nil || result.State != tt.state || doer.calls != 1 {
+					t.Fatalf("deadline: state = %v, calls = %d, error = %v", result.State, doer.calls, err)
+				}
+				result, err = client.Continue(t.Context(), result, ContinueRequest{})
+			}
+			if err != nil || result.State != wantState || doer.calls != 2 {
+				t.Fatalf("state = %v, calls = %d, error = %v", result.State, doer.calls, err)
+			}
+		})
+	}
+}
+
+func TestConfigurationPollUsesPrimaryInterval(t *testing.T) {
+	for _, state := range []State{StatePendingConfiguration, StatePendingActivation} {
+		for _, body := range []string{
+			`{"ap2009":{"OperationResult":1,"PollingInterval":0,"PrimaryConfiguration":{"ServiceStatus":2}}}`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="PollingInterval" value="0"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/></characteristic></characteristic></wap-provisioningdoc>`,
+		} {
+			var wait time.Duration
+			client := newClient(Config{
+				Entitlement: Entitlement{Server: "https://carrier.example", PollInterval: 3 * time.Second},
+				HTTPClient:  &queueDoer{bodies: []string{body}},
+				Sleep: func(_ context.Context, delay time.Duration) error {
+					wait = delay
+					return context.Canceled
+				},
+			})
+			result := pendingResult(state, &transferSession{offer: alignmentOffer(), updateAccepted: state == StatePendingActivation})
+			result, err := client.Continue(t.Context(), result, ContinueRequest{})
+			if !errors.Is(err, context.Canceled) || wait != 3*time.Second || result.State != state {
+				t.Errorf("state=%v wait=%v err=%v for %s", result.State, wait, err, body)
+			}
+		}
+	}
+}
+
 func TestConfigurationRejectsExplicitOperationFailure(t *testing.T) {
 	for _, installed := range []bool{false, true} {
 		t.Run(fmt.Sprint(installed), func(t *testing.T) {
-			client := newClient(Config{Entitlement: Entitlement{Server: "https://carrier.example"}, HTTPClient: &queueDoer{bodies: []string{`{"APPLICATION":{"OperationResult":100,"GeneralErrorText":"request rejected","PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`}}})
-			result := &Result{State: StatePendingConfiguration, session: &transferSession{offer: alignmentOffer()}}
+			client := newClient(Config{Entitlement: Entitlement{Server: "https://carrier.example"}, HTTPClient: &queueDoer{bodies: []string{`{"APPLICATION":{"OperationResult":100,"GeneralErrorText":"request rejected","PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`}}})
+			result := pendingResult(StatePendingConfiguration, &transferSession{offer: alignmentOffer()})
 			if installed {
-				result.State = StatePendingActivation
-				result.UpdateSubscription = &ODSAResponse{OperationResult: OperationResultSuccess, SubscriptionResult: SubscriptionResultDone}
+				result.setState(StatePendingActivation, ActivationPendingEvent{})
+				result.session.updateAccepted = true
 			}
 			next, err := client.Continue(t.Context(), result, ContinueRequest{})
 			var denied *CarrierDeniedError
@@ -121,7 +359,7 @@ func TestConfigurationRetainsRotatedCredentials(t *testing.T) {
 					t.Fatal("unexpected repeated query")
 				}
 				if queries == 1 {
-					return responseWithCookie(200, `{"TOKEN":{"token":"rotated","Validity":3600},"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":1}}}`, "SESSION=new"), nil
+					return responseWithCookie(200, `{"TOKEN":{"token":"rotated","Validity":3600},"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":1}}}`, "SESSION=new"), nil
 				}
 				if got := req.Header.Get("Cookie"); got != "SESSION=new" {
 					t.Errorf("cookie=%q", got)
@@ -133,12 +371,12 @@ func TestConfigurationRetainsRotatedCredentials(t *testing.T) {
 				} else if req.URL.Query().Get("token") != "rotated" {
 					t.Error("rotated token not used")
 				}
-				return response(200, `{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+				return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 			})})
 			if temporary {
 				client.transfer.entitlement.TransferType = TransferTypeTemporaryToken
 			}
-			result := &Result{State: StatePendingConfiguration, session: &transferSession{offer: offer}}
+			result := pendingResult(StatePendingConfiguration, &transferSession{offer: offer})
 			next, err := client.Continue(t.Context(), result, ContinueRequest{})
 			if err != nil || next.State != StatePendingDownload || queries != 2 {
 				t.Fatalf("state=%v queries=%d error=%v", next.State, queries, err)
@@ -175,13 +413,13 @@ func TestRenewTemporaryTokenWithoutSourceReauthentication(t *testing.T) {
 					if query.Get("temporary_token") == "expired" {
 						return response(511, ""), nil
 					}
-					return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+					return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 				default:
 					t.Fatalf("unexpected reauthentication operation %q", op)
 					return nil, errors.New("unexpected operation")
 				}
 			})})
-			result := &Result{State: StatePendingConfiguration, session: &transferSession{offer: offer}}
+			result := pendingResult(StatePendingConfiguration, &transferSession{offer: offer})
 			next, err := client.Continue(t.Context(), result, ContinueRequest{})
 			if err != nil || next.State != StatePendingDownload {
 				t.Fatalf("result=%v error=%v", next.State, err)
@@ -206,7 +444,7 @@ func TestContinueCredentialRefreshError(t *testing.T) {
 	})
 	offer := alignmentOffer()
 	offer.AuthToken = AuthToken{}
-	pending := &Result{State: StatePendingConfiguration, session: &transferSession{offer: offer}}
+	pending := pendingResult(StatePendingConfiguration, &transferSession{offer: offer})
 
 	result, err := client.Continue(t.Context(), pending, ContinueRequest{})
 	var httpErr *HTTPError
@@ -226,9 +464,9 @@ func TestContinuePendingConfigurationOnlyQueriesConfiguration(t *testing.T) {
 		if req.URL.Query().Get("operation") != string(OperationAcquireConf) {
 			t.Fatal("subscription submitted again")
 		}
-		return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":3,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+		return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":3,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 	})})
-	next, err := client.Continue(t.Context(), &Result{State: StatePendingConfiguration, session: &transferSession{offer: alignmentOffer()}}, ContinueRequest{})
+	next, err := client.Continue(t.Context(), pendingResult(StatePendingConfiguration, &transferSession{offer: alignmentOffer()}), ContinueRequest{})
 	if err != nil || next.State != StatePendingDownload {
 		t.Fatalf("result=%v error=%v", next.State, err)
 	}
@@ -236,8 +474,8 @@ func TestContinuePendingConfigurationOnlyQueriesConfiguration(t *testing.T) {
 
 func TestAndroidOptionalHintsFallback(t *testing.T) {
 	for _, body := range []string{
-		`{"TOKEN":{"token":"auth","Validity":"invalid"},"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":"invalid","PollingIntervalUnit":"invalid"}}}`,
-		`<wap-provisioningdoc><characteristic type="TOKEN"><parm name="token" value="auth"/><parm name="Validity" value="-1"/></characteristic><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="invalid"/></characteristic></characteristic></wap-provisioningdoc>`,
+		`{"TOKEN":{"token":"auth","Validity":"invalid"},"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":"invalid","PollingIntervalUnit":"invalid"}}}`,
+		`<wap-provisioningdoc><characteristic type="TOKEN"><parm name="token" value="auth"/><parm name="Validity" value="-1"/></characteristic><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="invalid"/></characteristic></characteristic></wap-provisioningdoc>`,
 	} {
 		var resp ODSAResponse
 		if err := resp.UnmarshalBinary([]byte(body)); err != nil {
@@ -247,7 +485,7 @@ func TestAndroidOptionalHintsFallback(t *testing.T) {
 			t.Fatalf("validity=%d pollingSet=%t", resp.AuthTokenValidity, resp.PollingIntervalSet)
 		}
 		client := newClient(Config{Entitlement: Entitlement{PollInterval: 2 * time.Minute}})
-		if interval, ok := client.pollInterval(&resp); !ok || interval != 2*time.Minute {
+		if interval, ok := client.pollInterval(&resp, pollMinutes); !ok || interval != 2*time.Minute {
 			t.Fatalf("Google polling=%s enabled=%t", interval, ok)
 		}
 
@@ -258,7 +496,7 @@ func TestInvalidUserInputRetainsPrompt(t *testing.T) {
 	client := newClient(Config{Entitlement: Entitlement{Server: "https://carrier.example"}, HTTPClient: &queueDoer{bodies: []string{
 		`{"APPLICATION":{"OperationResult":1,"SubscriptionResult":8,"MSG":{"Message":"Enter PIN","Accept_btn":1,"Accept_freetext":1}}}`,
 		`{"APPLICATION":{"OperationResult":104,"GeneralErrorText":"invalid PIN"}}`,
-		`{"APPLICATION":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}`,
+		`{"APPLICATION":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}`,
 	}}})
 	result, err := client.activate(t.Context(), alignmentOffer(), UserInputResult{Button: MessageButtonUnknown})
 	if err != nil {
@@ -294,11 +532,11 @@ func TestContinuePendingConfigurationAndActivation(t *testing.T) {
 					return response(200, `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":3}}`), nil
 				}
 				if slices.Contains(calls[:len(calls)-1], OperationAcquireConf) {
-					return response(200, `{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.test"}}}}`), nil
+					return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.test","ProfileIccid":"8900000000000000000"}}}}`), nil
 				}
-				return response(200, `{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":0}}}`), nil
+				return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":2,"PollingInterval":0}}}`), nil
 			})})
-			result := &Result{State: StatePendingDownload, session: &transferSession{offer: &transferOffer{SourceIdentity: Identity{MCC: "450", MNC: "05", IMSI: "450051234567890"}, AuthToken: AuthToken{Value: "token"}}}}
+			result := pendingResult(StatePendingDownload, &transferSession{offer: &transferOffer{SourceIdentity: Identity{MCC: "450", MNC: "05", IMSI: "450051234567890"}, AuthToken: AuthToken{Value: "token"}}})
 			var err error
 			if tt.afterDownload {
 				result, err = c.CompleteActivation(context.Background(), result, ActivationResult{ICCID: "new-iccid"})
@@ -393,7 +631,7 @@ func TestGoogleInvalidUserInputPreservesCredentials(t *testing.T) {
 								if fields.Get("MSG_response") != "1234" || fields.Get("MSG_btn") != MessageButtonAccepted.String() {
 									t.Error("corrected answer was not sent")
 								}
-								return response(200, `{"ap2009":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}`), nil
+								return response(200, `{"ap2009":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}`), nil
 							default:
 								t.Fatalf("unexpected HTTP call %d", calls)
 								return nil, nil
@@ -454,7 +692,7 @@ func TestTransferPropagatesEligibilityTarget(t *testing.T) {
 						}
 						return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryAppEligibility":1}}`), nil
 					case OperationManage:
-						return response(200, `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}`), nil
+						return response(200, `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":2,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}`), nil
 					default:
 						t.Fatalf("unexpected operation %q", op)
 						return nil, nil
@@ -536,10 +774,10 @@ func TestDownloadConfigurationRetryAfter(t *testing.T) {
 							if queries > 2 {
 								t.Fatal("unexpected repeated configuration request")
 							}
-							return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+							return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 						}),
 					})
-					result := &Result{State: StatePendingConfiguration, session: &transferSession{offer: offer}}
+					result := pendingResult(StatePendingConfiguration, &transferSession{offer: offer})
 					next, err := client.Continue(t.Context(), result, ContinueRequest{})
 					if len(tt.wantDelay) == 0 {
 						if !isHTTPStatus(err, tt.status) || next != result || next.State != StatePendingConfiguration || queries != 1 {
@@ -596,7 +834,7 @@ func TestDownloadRetryTimeoutAndCancellationRemainResumable(t *testing.T) {
 						resp.Header = http.Header{"Retry-After": []string{"300"}}
 						return resp, nil
 					}
-					return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+					return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 				}),
 			})
 			result, err := client.activate(ctx, alignmentOffer(), UserInputResult{Button: MessageButtonUnknown})
@@ -630,7 +868,7 @@ func TestRegressionGoogleTransferBranches(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			doer := &queueDoer{bodies: []string{tt.body, `{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`}}
+			doer := &queueDoer{bodies: []string{tt.body, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`}}
 			c := newClient(Config{HTTPClient: doer, Entitlement: Entitlement{Server: "https://example.test", TransferType: TransferTypeTS43V8}})
 			result, err := c.activate(context.Background(), &transferOffer{SourceIdentity: Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"}, AuthToken: AuthToken{Value: "audit"}}, UserInputResult{Button: MessageButtonUnknown})
 			if tt.invalid {
@@ -669,7 +907,7 @@ func TestRegressionAfterSourceDeletion(t *testing.T) {
 				if len(calls) == 1 {
 					return response(200, `{"APPLICATION":{"OperationResult":1,"SubscriptionResult":6}}`), nil
 				}
-				return response(200, `{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example"}}}}`), nil
+				return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.example","ProfileIccid":"8900000000000000000"}}}}`), nil
 			})
 			c := newClient(Config{HTTPClient: doer, Entitlement: Entitlement{Server: "https://example.test", TransferType: tt.transfer}})
 			r, err := c.activate(context.Background(), &transferOffer{SourceIdentity: Identity{MCC: "310", MNC: "260", IMSI: "310260123456789"}, AuthToken: AuthToken{Value: "audit"}, TemporaryToken: TemporaryToken{Value: "temp"}}, UserInputResult{Button: MessageButtonUnknown})
@@ -765,9 +1003,9 @@ func TestContinueAfterConfigurationHTTPError(t *testing.T) {
 				if queries == 1 {
 					return response(http.StatusServiceUnavailable, ""), nil
 				}
-				return response(200, `{"APPLICATION":{"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.test"}}}}`), nil
+				return response(200, `{"APPLICATION":{"OperationResult":1,"PrimaryConfiguration":{"ServiceStatus":1,"DownloadInfo":{"ProfileSmdpAddress":"smdp.test","ProfileIccid":"8900000000000000000"}}}}`), nil
 			})})
-			result := &Result{State: StatePendingDownload, session: &transferSession{offer: &transferOffer{SourceIdentity: Identity{MCC: "450", MNC: "05", IMSI: "450051234567890"}, AuthToken: AuthToken{Value: "auth"}}}}
+			result := pendingResult(StatePendingDownload, &transferSession{offer: &transferOffer{SourceIdentity: Identity{MCC: "450", MNC: "05", IMSI: "450051234567890"}, AuthToken: AuthToken{Value: "auth"}}})
 			var err error
 			if tt.installed {
 				result, err = client.CompleteActivation(t.Context(), result, ActivationResult{ICCID: "installed"})
@@ -912,7 +1150,7 @@ func TestTransferDiscoversEntitlementServer(t *testing.T) {
 				if got := query.Get("operation_type"); got != OperationTypeTransferSubscription.String() {
 					t.Errorf("operation_type = %q, want %s", got, OperationTypeTransferSubscription)
 				}
-				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="2"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></wap-provisioningdoc>`), nil
+				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="2"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/><parm name="ProfileIccid" value="8900000000000000000"/></characteristic></characteristic></wap-provisioningdoc>`), nil
 			case OperationAcquireConf:
 				t.Fatal("AcquireConfiguration was called before profile download")
 				return response(500, ""), nil
@@ -937,8 +1175,8 @@ func TestTransferDiscoversEntitlementServer(t *testing.T) {
 	if result.State != StatePendingDownload {
 		t.Errorf("State = %d, want %d", result.State, StatePendingDownload)
 	}
-	if client.transfer.entitlement.Server != "https://carrier.example/ts43" {
-		t.Errorf("Server = %q, want discovered carrier server", client.transfer.entitlement.Server)
+	if client.transfer.entitlement.Server != "" {
+		t.Errorf("discovery modified the client defaults: %q", client.transfer.entitlement.Server)
 	}
 	if got := requestOperationNames(calls); got != ",CheckEligibility,AcquireTemporaryToken,ManageSubscription" {
 		t.Errorf("calls = %s", got)
@@ -978,7 +1216,7 @@ func TestTransferKeepsExplicitEntitlementServer(t *testing.T) {
 				if got := req.URL.Query().Get("operation_type"); got != OperationTypeTransferSubscription.String() {
 					t.Errorf("operation_type = %q, want %s", got, OperationTypeTransferSubscription)
 				}
-				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="2"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></wap-provisioningdoc>`), nil
+				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="2"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/><parm name="ProfileIccid" value="8900000000000000000"/></characteristic></characteristic></wap-provisioningdoc>`), nil
 			case OperationAcquireConf:
 				t.Fatal("AcquireConfiguration was called before profile download")
 				return response(500, ""), nil
@@ -1107,7 +1345,7 @@ func TestContinueAfterSourceProfileDeletionUsesReturnedToken(t *testing.T) {
 							if strings.Contains(body, `"old_terminal_iccid"`) || strings.Contains(body, `"old_terminal_id"`) {
 								t.Errorf("AcquireConfiguration body = %s, want no old terminal identifiers", body)
 							}
-							return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileActivationCode" value="`+base64.StdEncoding.EncodeToString([]byte(activationCode))+`"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
+							return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileActivationCode" value="`+base64.StdEncoding.EncodeToString([]byte(activationCode))+`"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
 						}
 						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="2"/><characteristic type="DownloadInfo"><parm name="ProfileActivationCode" value="`+base64.StdEncoding.EncodeToString([]byte(activationCode))+`"/></characteristic></characteristic></wap-provisioningdoc>`), nil
 					default:
@@ -1343,7 +1581,7 @@ func TestTransferRejectsUnsupportedCapabilitiesBeforeHTTP(t *testing.T) {
 	}
 }
 
-func TestActivateDoesNotRunTargetActivationBeforeDownload(t *testing.T) {
+func TestActivateRejectsUpdateResultBeforeDownload(t *testing.T) {
 	doer := &queueDoer{bodies: []string{
 		`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="3"/></characteristic></wap-provisioningdoc>`,
 	}}
@@ -1364,11 +1602,9 @@ func TestActivateDoesNotRunTargetActivationBeforeDownload(t *testing.T) {
 		TargetDevice:   Device{IMEI: "222222222222222", EID: "89049032000001000000000000000000"},
 		AuthToken:      AuthToken{Value: "temp"},
 	}, UserInputResult{Button: MessageButtonUnknown})
-	if err != nil {
-		t.Fatalf("activate() error = %v", err)
-	}
-	if result.State != StateDone {
-		t.Errorf("State = %d, want %d", result.State, StateDone)
+	var denied *CarrierDeniedError
+	if !errors.As(err, &denied) || denied.Result != result.ManageSubscription || result.Event != nil {
+		t.Errorf("initial result 3: result = %+v, error = %v", result, err)
 	}
 	if doer.calls != 1 {
 		t.Errorf("HTTP calls = %d, want only transfer ManageSubscription", doer.calls)
@@ -1476,7 +1712,7 @@ func TestPollConfigurationRetriesAfterHTTP511(t *testing.T) {
 				if query.Get("temporary_token") == "old-temp" {
 					return response(511, ""), nil
 				}
-				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileIccid" value="8900000000000000000"/><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
+				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileIccid" value="8900000000000000000"/><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
 			default:
 				t.Fatalf("unexpected operation %q", query.Get("operation"))
 				return response(500, ""), nil
@@ -1590,7 +1826,7 @@ func TestActivateTypeTwoDelayedDownloadWithTemporaryToken(t *testing.T) {
 						if query.Get("token") == "old-auth" {
 							return response(511, ""), nil
 						}
-						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileIccid" value="8900000000000000000"/><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
+						return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileIccid" value="8900000000000000000"/><parm name="ProfileSmdpAddress" value="smdp.example"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`), nil
 					default:
 						t.Fatalf("unexpected operation %q", query.Get("operation"))
 						return response(500, ""), nil
@@ -1724,15 +1960,15 @@ func TestContinueRequiresPendingRequestBodies(t *testing.T) {
 		},
 		{
 			name:   "missing user input",
-			result: &Result{State: StatePendingUserInput, session: &transferSession{offer: &transferOffer{}}},
+			result: pendingResult(StatePendingUserInput, &transferSession{offer: &transferOffer{}}),
 		},
 		{
 			name:   "missing websheet result",
-			result: &Result{State: StatePendingWebsheet, session: &transferSession{offer: &transferOffer{}}},
+			result: pendingResult(StatePendingWebsheet, &transferSession{offer: &transferOffer{}}),
 		},
 		{
 			name:   "missing source profile deletion confirmation",
-			result: &Result{State: StatePendingSourceProfileDeletion, session: &transferSession{offer: &transferOffer{}}},
+			result: pendingResult(StatePendingSourceProfileDeletion, &transferSession{offer: &transferOffer{}}),
 		},
 		{
 			name:   "missing offer",
@@ -1755,8 +1991,8 @@ func TestPollConfigurationUsesServerPollingInterval(t *testing.T) {
 	var sleeps []time.Duration
 	client, err := New(&Config{
 		HTTPClient: &queueDoer{bodies: []string{
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="2"/></characteristic></characteristic></wap-provisioningdoc>`,
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="2"/></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/><parm name="ProfileIccid" value="8900000000000000000"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`,
 		}},
 		Entitlement: Entitlement{Server: "https://example.test/ts43", PollTimeout: time.Hour, PollInterval: time.Second},
 		Source:      Endpoint{Channel: fakeChannel{}, Device: Device{IMEI: "111111111111111"}},
@@ -1788,8 +2024,8 @@ func TestPollConfigurationUsesPollingIntervalUnit(t *testing.T) {
 	var sleeps []time.Duration
 	client, err := New(&Config{
 		HTTPClient: &queueDoer{bodies: []string{
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="2"/><parm name="PollingIntervalUnit" value="1"/></characteristic></characteristic></wap-provisioningdoc>`,
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="2"/><parm name="PollingIntervalUnit" value="1"/></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/><parm name="ProfileIccid" value="8900000000000000000"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`,
 		}},
 		Entitlement: Entitlement{Server: "https://example.test/ts43", PollTimeout: time.Hour, PollInterval: time.Minute},
 		Source:      Endpoint{Channel: fakeChannel{}, Device: Device{IMEI: "111111111111111"}},
@@ -1821,8 +2057,8 @@ func TestPollConfigurationUsesConfiguredIntervalWhenServerOmitsPollingInterval(t
 	var sleeps []time.Duration
 	client, err := New(&Config{
 		HTTPClient: &queueDoer{bodies: []string{
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/></characteristic></characteristic></wap-provisioningdoc>`,
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/><characteristic type="DownloadInfo"><parm name="ProfileSmdpAddress" value="smdp.example"/><parm name="ProfileIccid" value="8900000000000000000"/></characteristic></characteristic></characteristic></wap-provisioningdoc>`,
 		}},
 		Entitlement: Entitlement{Server: "https://example.test/ts43", PollTimeout: time.Hour, PollInterval: 3 * time.Second},
 		Source:      Endpoint{Channel: fakeChannel{}, Device: Device{IMEI: "111111111111111"}},
@@ -1853,7 +2089,7 @@ func TestPollConfigurationUsesConfiguredIntervalWhenServerOmitsPollingInterval(t
 func TestPollConfigurationStopsWhenPollingIntervalIsZero(t *testing.T) {
 	client, err := New(&Config{
 		HTTPClient: &queueDoer{bodies: []string{
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="0"/></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="2"/><parm name="PollingInterval" value="0"/></characteristic></characteristic></wap-provisioningdoc>`,
 		}},
 		Entitlement: Entitlement{Server: "https://example.test/ts43", PollTimeout: time.Hour, PollInterval: time.Second},
 		Source:      Endpoint{Channel: fakeChannel{}, Device: Device{IMEI: "111111111111111"}},
@@ -1905,7 +2141,7 @@ func TestActivateReturnsSMDSDiscoveryEventForDelayedDownload(t *testing.T) {
 				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><parm name="SubscriptionResult" value="4"/></characteristic></wap-provisioningdoc>`), nil
 			case OperationAcquireConf:
 				acquireConfigurationCalled = true
-				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/></characteristic></characteristic></wap-provisioningdoc>`), nil
+				return response(200, `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="1"/></characteristic></characteristic></wap-provisioningdoc>`), nil
 			default:
 				t.Fatalf("unexpected operation %q", req.URL.Query().Get("operation"))
 				return response(500, ""), nil
@@ -1959,12 +2195,8 @@ func TestPollConfigurationHandlesDeactivatedServiceStatus(t *testing.T) {
 		body string
 	}{
 		{
-			name: "deactivated",
-			body: `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="3"/></characteristic></characteristic></wap-provisioningdoc>`,
-		},
-		{
 			name: "deactivated no reuse",
-			body: `<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="4"/></characteristic></characteristic></wap-provisioningdoc>`,
+			body: `<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"><parm name="ServiceStatus" value="4"/></characteristic></characteristic></wap-provisioningdoc>`,
 		},
 	}
 	for _, tt := range tests {
@@ -2001,7 +2233,7 @@ func TestPollConfigurationHandlesDeactivatedServiceStatus(t *testing.T) {
 func TestPollConfigurationRejectsUnknownServiceStatus(t *testing.T) {
 	client, err := New(&Config{
 		HTTPClient: &queueDoer{bodies: []string{
-			`<wap-provisioningdoc><characteristic type="APPLICATION"><characteristic type="PrimaryConfiguration"></characteristic></characteristic></wap-provisioningdoc>`,
+			`<wap-provisioningdoc><characteristic type="APPLICATION"><parm name="OperationResult" value="1"/><characteristic type="PrimaryConfiguration"></characteristic></characteristic></wap-provisioningdoc>`,
 		}},
 		Entitlement: Entitlement{Server: "https://example.test/ts43", PollTimeout: time.Hour, PollInterval: time.Second},
 		Source:      Endpoint{Channel: fakeChannel{}, Device: Device{IMEI: "111111111111111"}},

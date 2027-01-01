@@ -248,7 +248,9 @@ func TestLoggingTransportRestoresBodies(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			transport := newLoggingTransport(slog.New(slog.NewTextHandler(io.Discard, nil)), roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var logOutput strings.Builder
+			logger := slog.New(slog.NewTextHandler(&logOutput, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			transport := newLoggingTransport(logger, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				body, err := io.ReadAll(req.Body)
 				if err != nil {
 					t.Fatalf("ReadAll(request.Body) error = %v", err)
@@ -259,7 +261,7 @@ func TestLoggingTransportRestoresBodies(t *testing.T) {
 				return &http.Response{
 					StatusCode: 200,
 					Status:     "200 OK",
-					Header:     make(http.Header),
+					Header:     http.Header{"X-Test-Reply": {"reply-header-value"}},
 					Body:       io.NopCloser(strings.NewReader(tt.responseBody)),
 				}, nil
 			}))
@@ -268,6 +270,7 @@ func TestLoggingTransportRestoresBodies(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewRequest error = %v", err)
 			}
+			req.Header.Set("X-Test-Request", "request-header-value")
 			resp, err := transport.RoundTrip(req)
 			if err != nil {
 				t.Fatalf("RoundTrip error = %v", err)
@@ -278,6 +281,11 @@ func TestLoggingTransportRestoresBodies(t *testing.T) {
 			}
 			if string(got) != tt.responseBody {
 				t.Errorf("response body = %q, want %q", got, tt.responseBody)
+			}
+			for _, detail := range []string{req.URL.String(), resp.Status, "request-header-value", "reply-header-value", tt.requestBody, tt.responseBody} {
+				if !strings.Contains(logOutput.String(), detail) {
+					t.Errorf("DEBUG log omitted %q", detail)
+				}
 			}
 		})
 	}
@@ -465,11 +473,20 @@ func TestRegressionTimeout(t *testing.T) {
 		{"custom HTTP client", Config{HTTPClient: &http.Client{Timeout: 7 * time.Second}}, 7 * time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.Entitlements = &EntitlementConfigs{records: []entitlementRecord{{
+				MCCMNC: "00101", EntitlementServer: "https://example.test", SupportEsimToEsimTransfer: true, TimeoutSeconds: 60,
+			}}}
 			c := newClient(tt.cfg)
 			t.Cleanup(c.CloseIdleConnections)
-			c.applyDiscoveredEntitlement(Entitlement{Server: "https://example.test", Timeout: time.Minute})
-			if got := c.runtime.httpClient.(*http.Client).Timeout; got != tt.want {
+			resolved, err := c.forIdentity(Identity{MCC: "001", MNC: "01"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resolved.runtime.httpClient.(*http.Client).Timeout; got != tt.want {
 				t.Errorf("timeout = %v, want %v", got, tt.want)
+			}
+			if resolved.runtime.httpClient.(*http.Client).Transport != c.runtime.httpClient.(*http.Client).Transport {
+				t.Error("discovery replaced the connection pool")
 			}
 		})
 	}

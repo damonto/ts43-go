@@ -43,7 +43,7 @@ func TestBuildHTTPRequest(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := buildHTTPRequest(
+			req, err := carrierRequest.buildHTTPRequest(
 				context.Background(),
 				Entitlement{Server: "https://example.test/ts43", UsePost: tt.post},
 				Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
@@ -74,12 +74,15 @@ func TestBuildHTTPRequest(t *testing.T) {
 			if req.Header.Get("User-Agent") == "" {
 				t.Error("User-Agent is empty")
 			}
+			if fields := alignmentRequestFields(t, req); fields.Has("notif_token") || fields.Has("notif_action") {
+				t.Error("notification fields present without an FCM token")
+			}
 		})
 	}
 }
 
 func TestBuildHTTPRequestOmitsUnsetMessageButton(t *testing.T) {
-	req, err := buildHTTPRequest(
+	req, err := carrierRequest.buildHTTPRequest(
 		context.Background(),
 		Entitlement{Server: "https://example.test/ts43"},
 		Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
@@ -119,7 +122,7 @@ func TestBuildHTTPSendsConfiguredApp(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := buildHTTPRequest(
+			req, err := carrierRequest.buildHTTPRequest(
 				context.Background(),
 				Entitlement{Server: "https://example.test/ts43"},
 				Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
@@ -189,7 +192,7 @@ func TestBuildHTTPTruncatesDeviceFields(t *testing.T) {
 			},
 		} {
 			t.Run(fmt.Sprintf("post_%t/%s", post, tt.name), func(t *testing.T) {
-				req, err := buildHTTPRequest(
+				req, err := carrierRequest.buildHTTPRequest(
 					t.Context(),
 					Entitlement{Server: "https://example.test/ts43", UsePost: post},
 					Identity{IMSI: "001010123456789", MCC: "001", MNC: "01"},
@@ -212,6 +215,9 @@ func TestBuildHTTPTruncatesDeviceFields(t *testing.T) {
 				}
 				fields := requestFields(t, req)
 				for i, key := range []string{"terminal_vendor", "terminal_model", "terminal_sw_version"} {
+					if _, present := fields[key]; present != (!post || tt.want[i] != "") {
+						t.Errorf("presence of %s = %t for %s", key, present, req.Method)
+					}
 					if got := fields[key]; got != tt.want[i] {
 						t.Errorf("%s=%q, want %q", key, got, tt.want[i])
 					}
@@ -219,6 +225,32 @@ func TestBuildHTTPTruncatesDeviceFields(t *testing.T) {
 				wantAgent := fmt.Sprintf("PRD-TS43 term-%s/%s %s/1.0 OS-Android/%s", tt.want[0], tt.want[1], DefaultODSAClientTS43, tt.want[2])
 				if got := req.Header.Get("User-Agent"); got != wantAgent {
 					t.Errorf("User-Agent=%q, want %q", got, wantAgent)
+				}
+			})
+		}
+	}
+}
+
+func TestRequestGID1(t *testing.T) {
+	for _, post := range []bool{false, true} {
+		for _, tt := range []struct {
+			name, version, explicit, sim, want string
+			present                            bool
+		}{
+			{"older subscription", "11.0", "", "00AB", "", false},
+			{"older explicit", "11.0", "00CD", "00AB", "00CD", true},
+			{"subscription", "12.0", "", "00AB", "00AB", true},
+			{"explicit wins", "14.0", "00CD", "00AB", "00CD", true},
+			{"unavailable", "12.0", "", "", "", !post},
+		} {
+			t.Run(fmt.Sprintf("post_%t/%s", post, tt.name), func(t *testing.T) {
+				req, err := carrierRequest.buildHTTPRequest(t.Context(), Entitlement{Server: "https://example.test", UsePost: post}, Identity{GID1: tt.sim}, ServiceEntitlementRequest{App: AppODSAPrimary, AuthenticationToken: "token", EntitlementVersion: tt.version, GID1: tt.explicit}, ODSAOperation{}, "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				fields := alignmentRequestFields(t, req)
+				if fields.Get("GID1") != tt.want || fields.Has("GID1") != tt.present {
+					t.Errorf("GID1 = %q, present = %t", fields.Get("GID1"), fields.Has("GID1"))
 				}
 			})
 		}
@@ -266,7 +298,7 @@ func TestEAPRelayAccept(t *testing.T) {
 }
 
 func TestBuildHTTPRequiresApp(t *testing.T) {
-	_, err := buildHTTPRequest(
+	_, err := carrierRequest.buildHTTPRequest(
 		context.Background(),
 		Entitlement{Server: "https://example.test/ts43"},
 		Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
@@ -287,7 +319,7 @@ func TestBuildHTTPRequiresApp(t *testing.T) {
 }
 
 func TestBuildHTTPRequestSendsExplicitRejectedMessageButton(t *testing.T) {
-	req, err := buildHTTPRequest(
+	req, err := carrierRequest.buildHTTPRequest(
 		context.Background(),
 		Entitlement{Server: "https://example.test/ts43"},
 		Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
@@ -327,7 +359,7 @@ func TestBuildHTTPRequestsSendsExtendedFields(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := buildHTTPRequest(
+			req, err := carrierRequest.buildHTTPRequest(
 				context.Background(),
 				Entitlement{Server: "https://example.test/ts43", UsePost: tt.post},
 				Identity{IMSI: "310260123456789", MCC: "310", MNC: "260"},
@@ -438,7 +470,7 @@ func TestTransferResponseNegotiation(t *testing.T) {
 				if tt.accept != "" {
 					request.Accept = tt.accept
 				}
-				built, err := buildHTTPRequest(t.Context(), client.transfer.entitlement, offer.SourceIdentity, request, ODSAOperation{}, client.clientTS43(), client.realm())
+				built, err := carrierRequest.buildHTTPRequest(t.Context(), client.transfer.entitlement, offer.SourceIdentity, request, ODSAOperation{}, client.clientTS43(), client.realm())
 				if err != nil {
 					t.Fatal(err)
 				}

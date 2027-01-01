@@ -56,41 +56,12 @@ func parseWebsheetCallback(line string) (*ts43.WebsheetResult, error) {
 	if line == "" {
 		return nil, errors.New("websheet callback is required")
 	}
-	if isWebsheetCallbackText(line) {
-		var callback ts43.WebsheetResult
-		if err := callback.UnmarshalText([]byte(line)); err != nil {
-			return nil, err
-		}
-		return &callback, nil
-	}
-	return parseWebsheetCommand(line)
-}
-
-func isWebsheetCallbackText(line string) bool {
-	line = strings.TrimSpace(line)
-	if strings.HasPrefix(line, "TS43_ODSA_CALLBACK") {
-		line = strings.TrimSpace(strings.TrimPrefix(line, "TS43_ODSA_CALLBACK"))
-	}
-	if strings.HasPrefix(line, "TS43_VOWIFI_CALLBACK") {
-		line = strings.TrimSpace(strings.TrimPrefix(line, "TS43_VOWIFI_CALLBACK"))
-	}
-	return strings.HasPrefix(line, "{") ||
-		strings.Contains(line, "ODSAServiceFlow.") ||
-		strings.Contains(line, "VoWiFiWebServiceFlow.") ||
-		strings.Contains(line, "WiFiCallingWebViewController.") ||
-		strings.Contains(line, "/_callback")
-}
-
-func parseWebsheetCommand(line string) (*ts43.WebsheetResult, error) {
 	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return nil, errors.New("websheet command is required")
-	}
 	switch strings.ToUpper(fields[0]) {
 	case "DONE":
 		callback := &ts43.WebsheetResult{Event: ts43.WebsheetEventFinishFlow}
 		if len(fields) > 1 {
-			callback.NextAction = operationFromText(fields[1])
+			callback.NextAction = ts43.WebsheetNextAction(fields[1])
 		}
 		return callback, nil
 	case "ACTIVATION":
@@ -145,34 +116,10 @@ func parseWebsheetCommand(line string) (*ts43.WebsheetResult, error) {
 	case "DISMISS":
 		return &ts43.WebsheetResult{Event: ts43.WebsheetEventDismissFlow}, nil
 	default:
-		return nil, fmt.Errorf("unknown websheet command %q", fields[0])
-	}
-}
-
-func operationFromText(s string) ts43.Operation {
-	switch normalizeCallbackName(s) {
-	case "":
-		return ""
-	case "acquireconfiguration", "acquireconf", "configuration":
-		return ts43.OperationAcquireConf
-	case "managesubscription", "manage":
-		return ts43.OperationManage
-	default:
-		return ts43.Operation(s)
-	}
-}
-
-func normalizeCallbackName(name string) string {
-	name = strings.TrimSpace(name)
-	name = strings.TrimSuffix(name, "()")
-	var b strings.Builder
-	for _, r := range name {
-		if r >= 'A' && r <= 'Z' {
-			r += 'a' - 'A'
+		var callback ts43.WebsheetResult
+		if err := callback.UnmarshalText([]byte(line)); err != nil {
+			return nil, err
 		}
-		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
-			b.WriteRune(r)
-		}
+		return &callback, nil
 	}
-	return b.String()
 }
